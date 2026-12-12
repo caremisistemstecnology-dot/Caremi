@@ -1,1341 +1,592 @@
 'use strict';
-const VERSION = '1.1.5';
-const CAREMI_WHATSAPP = '525611586976';
-const $ = (s, r=document) => r.querySelector(s);
-const $$ = (s, r=document) => [...r.querySelectorAll(s)];
-const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-const money = cents => '$' + (Number(cents || 0) / 100).toLocaleString('es-MX', {minimumFractionDigits:2, maximumFractionDigits:2});
-const cents = pesos => Math.round(Number(pesos || 0) * 100);
-const pesos = c => (Number(c || 0) / 100).toFixed(2);
-const today = () => new Date().toLocaleDateString('en-CA', {timeZone:'America/Mexico_City'});
-const uid = () => crypto.randomUUID ? crypto.randomUUID() : 'id-' + Date.now() + '-' + Math.random().toString(16).slice(2);
-const norm = s => String(s || '').normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase().trim();
-// Sheets pudo guardar el código como número sin cero inicial y la fecha
-// como Date; se compara normalizado para reconocer el mismo producto/día.
-const codeKey = code => { const str=String(code ?? '').trim(); return /^\d+$/.test(str) ? (str.replace(/^0+/,'') || '0') : str; };
-const dateOnly = v => {
-  if (!v) return '';
-  const str=String(v).trim();
-  if (/^\d{4}-\d{2}-\d{2}/.test(str)) return str.slice(0,10);
-  const d=new Date(str);
-  return isNaN(d) ? str : d.toLocaleDateString('en-CA',{timeZone:'America/Mexico_City'});
+/* Licencias Caremi — Panel privado de Alfredo (Caremi Sistems Technology) */
+
+const LS_URL = 'caremiLicenciasUrl';
+const LS_SESSION = 'caremiLicenciasSession';
+const PLANES = {
+  esencial: { nombre: 'Esencial', mensual: 199, anual: 1990, dispositivos: 1 },
+  negocio: { nombre: 'Negocio', mensual: 299, anual: 2990, dispositivos: 3 },
+  plus: { nombre: 'Plus', mensual: 499, anual: 4990, dispositivos: 5 }
 };
-const ticketTitle = sale => sale.folio ? 'Ticket #' + String(sale.folio).padStart(4,'0') : 'Ticket · por sincronizar';
+const ESTADOS = { activa: 'Activa', prueba: 'En prueba', vencida: 'Vencida', suspendida: 'Suspendida', pendiente: 'Pendiente' };
 
-const store = {
-  get(k, fallback=null){ try { const v = localStorage.getItem('tendex_' + k); return v == null ? fallback : JSON.parse(v); } catch { return fallback; } },
-  set(k, v){ localStorage.setItem('tendex_' + k, JSON.stringify(v)); },
-  remove(k){ localStorage.removeItem('tendex_' + k); }
-};
+let backendUrl = localStorage.getItem(LS_URL) || '';
+let session = null;
+try { session = JSON.parse(localStorage.getItem(LS_SESSION) || 'null'); } catch (e) { session = null; }
+let businesses = [];
+let dashboard = null;
 
-let device = store.get('device', null);
-if (!device || !device.deviceId || !device.installationId) {
-  device = {deviceId:uid(), installationId:uid(), createdAt:new Date().toISOString()};
-  store.set('device', device);
-}
-let authorization = store.get('license', null);
-let pendingAcknowledged = false;
-let connection = store.get('connection', {url:'', token:''});
-let session = store.get('session', '');
-let operator = store.get('operator', null);
-let data = store.get('data', null);
-let queue = store.get('queue', []);
-let view = 'vender';
-let cart = [];
-let paymentMethod = 'efectivo';
-let selectedOperator = null;
-let entryDraft = null;
-let syncing = false;
-let syncPromise = null;
-let lastSyncError = '';
+const $ = sel => document.querySelector(sel);
+const esc = v => String(v ?? '').replace(/[&<>"']/g, c =>
+  ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const money = n => '$' + Number(n || 0).toLocaleString('es-MX', { maximumFractionDigits: 2 });
+const fmtDate = iso => iso ? new Date(iso).toLocaleDateString('es-MX',
+  { day: 'numeric', month: 'short', year: 'numeric' }) : '—';
+const fmtDateTime = iso => iso ? new Date(iso).toLocaleString('es-MX',
+  { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }) : '—';
+const newRequestId = () => (crypto.randomUUID ? crypto.randomUUID()
+  : 'req-' + Date.now() + '-' + Math.random().toString(16).slice(2));
 
-function saveAll(){
-  store.set('connection', connection); store.set('session', session);
-  store.set('operator', operator); store.set('data', data); store.set('queue', queue);
-  store.set('device', device);
-  if (authorization) store.set('license', authorization);
+function toast(msg, isError) {
+  const t = $('#toast');
+  t.textContent = msg;
+  t.className = 'toast' + (isError ? ' error-toast' : '');
+  t.hidden = false;
+  clearTimeout(t._timer);
+  t._timer = setTimeout(() => { t.hidden = true; }, isError ? 5200 : 3200);
 }
-function rememberLicense(lic){
-  if (!lic) return;
-  const wasBlocked = licenseBlocked();
-  authorization = lic;
-  if (data) data.license = lic;
-  if (licenseBlocked() && !wasBlocked) pendingAcknowledged = false;
-  store.set('license', authorization);
-}
-function toast(msg){
-  const el = $('#toast'); el.textContent = msg; el.classList.remove('hidden');
-  clearTimeout(toast.t); toast.t = setTimeout(() => el.classList.add('hidden'), 4200);
-}
-function isAdmin(){ return !!(operator && operator.admin); }
-function currentLicense(){
-  return authorization || (data && data.license) || null;
-}
-function licenseStatus(){
-  const lic = currentLicense();
-  return lic ? lic.status : '';
-}
-function licenseBlocked(){
-  const lic = currentLicense();
-  if (!lic) return true;
-  if (typeof lic.allowed === 'boolean') {
-    if (!lic.allowed) return true;
-    const boundary = lic.graceUntil || lic.expiresAt;
-    return !boundary || new Date(boundary) < new Date();
+
+/* ---------- API ---------- */
+async function api(action, extra = {}, withSession = true) {
+  if (!backendUrl) throw new Error('Falta la URL del backend');
+  const body = { action, ...extra };
+  if (withSession) {
+    if (!session || !session.session) throw new Error('Sesión vencida, inicia sesión de nuevo');
+    body.session = session.session;
   }
-  if (!['activa','prueba'].includes(lic.status)) return true;
-  const boundary = lic.graceUntil || lic.expiresAt;
-  return !boundary || new Date(boundary) < new Date();
-}
-function licenseReason(){
-  const lic = currentLicense();
-  return lic ? String(lic.reason || '') : 'sin-configurar';
-}
-function licenseTitle(){
-  const st = licenseStatus();
-  const reason = licenseReason();
-  if (reason === 'sin-configurar' || reason === 'configuracion-incompleta') return 'Falta conectar Caremi';
-  if (reason === 'central-no-responde') return 'No se pudo validar Caremi';
-  if (reason === 'validacion-no-verificada') return 'Validación no verificada';
-  if (st === 'pendiente') return 'Registro pendiente';
-  if (st === 'suspendida') return 'Servicio suspendido';
-  if (st === 'vencida') return 'Renueva tu servicio';
-  return 'Licencia no activa';
-}
-function licenseMessage(){
-  const st = licenseStatus();
-  const reason = licenseReason();
-  if (reason === 'sin-configurar') return 'El backend de Tendex todavía no tiene configurada la conexión con el Panel de Licencias Caremi. Alfredo debe completar LICENCIAS_URL, LICENCIAS_TOKEN y LICENCIAS_SIGNING_SECRET en Propiedades del script.';
-  if (reason === 'configuracion-incompleta') return 'La conexión con Caremi está incompleta en el backend de Tendex. Alfredo debe revisar que existan LICENCIAS_URL, LICENCIAS_TOKEN y LICENCIAS_SIGNING_SECRET en Propiedades del script.';
-  if (reason === 'central-no-responde') return 'Tendex no pudo consultar el Panel de Licencias Caremi. Revisa la conexión y pulsa Revisar de nuevo; si sigue igual, Alfredo debe verificar LICENCIAS_URL en el backend.';
-  if (reason === 'validacion-no-verificada') return 'La respuesta de Caremi no se pudo verificar para este dispositivo. Alfredo debe revisar que LICENCIAS_TOKEN y LICENCIAS_SIGNING_SECRET correspondan al panel central.';
-  if (st === 'pendiente') return 'Este dispositivo todavía no está registrado en Caremi. Envía este ID para activarlo; no necesitas ingresar ningún código.';
-  if (st === 'suspendida') return 'El servicio de Tendex está suspendido. Contacta a Caremi para reactivarlo.';
-  if (st === 'vencida') return 'Tu licencia de Tendex venció. Contacta a Caremi para renovar y seguir vendiendo.';
-  return 'Tendex no tiene una licencia activa en este dispositivo. Contacta a Caremi para activarla o renovarla.';
-}
-function licenseExpiringSoon(){
-  const lic = currentLicense();
-  if (!lic || licenseBlocked() || !lic.expiresAt) return false;
-  return new Date(lic.expiresAt) - new Date() <= 3 * 24 * 60 * 60 * 1000;
-}
-function licenseNotice(){
-  if (licenseBlocked()) return licenseTitle() + ' · solo Tickets y Clientes';
-  if (licenseExpiringSoon()) return 'El servicio vence pronto · contacta a Caremi';
-  return '';
-}
-const MOVEMENT_TYPES = ['sale','entry','abono','cancelSale','cut','settings','productUpdate','stockAdjust'];
-function setStatus(){
-  const bar = $('#statusBar');
-  if (!operator) { bar.classList.add('hidden'); return; }
-  const parts = [];
-  if (!navigator.onLine) parts.push('Sin internet · trabajando en el celular');
-  if (queue.length) parts.push(queue.length + ' movimiento(s) por sincronizar');
-  const notice = licenseNotice();
-  if (notice) parts.push(notice);
-  if (lastSyncError) parts.push(lastSyncError);
-  const alertCount = isAdmin() ? (data?.alerts||[]).length : (data?.notifications||[]).length;
-  const settingsBtn = $('#settingsBtn');
-  if (settingsBtn) settingsBtn.dataset.badge = alertCount ? String(alertCount) : '';
-  bar.textContent = parts.join(' · ');
-  bar.className = parts.length ? (lastSyncError ? 'error' : (notice ? 'warn' : '')) : 'hidden';
-  bar.id = 'statusBar';
-}
-async function api(action, payload={}){
-  if (!connection.url || !connection.token) throw new Error('Falta conectar Tendex');
-  const res = await fetch(connection.url, {
-    method:'POST',
-    headers:{'Content-Type':'text/plain;charset=utf-8'},
-    body:JSON.stringify({token:connection.token, action, session,
-      deviceId:device.deviceId, installationId:device.installationId, ...payload})
-  });
-  if (!res.ok) throw new Error('El servidor respondió ' + res.status);
-  const json = await res.json();
-  if (!json.ok) throw new Error(json.error || 'No se pudo completar');
-  if (json.license) rememberLicense(json.license);
-  if (json.data && json.data.license) rememberLicense(json.data.license);
-  return json;
-}
-function queueOperation(type, payload, optimistic, options={}){
-  if (licenseBlocked()) {
-    toast(licenseTitle() + ' · contacta a Caremi');
-    return null;
-  }
-  const op = {uuid:uid(), type, payload, createdAt:new Date().toISOString(), operatorId:operator.id};
-  if (optimistic) optimistic(op);
-  queue.push(op); saveAll(); setStatus();
-  syncQueue();
-  return op;
-}
-function mergePendingLocal(oldData, newData){
-  if (!oldData || !newData || !queue.length) return newData;
-  const pending = new Set(queue.map(op=>op.uuid));
-  const keep = (oldList, newList, key) => {
-    const have = new Set((newList||[]).map(x=>String(x[key])));
-    return [...(newList||[]), ...(oldList||[]).filter(x=>pending.has(String(x[key]).replace(/-cargo$/,'')) && !have.has(String(x[key])))];
-  };
-  newData.sales = keep(oldData.sales, newData.sales, 'uuid');
-  newData.creditMovements = keep(oldData.creditMovements, newData.creditMovements, 'uuid');
-  const haveCustomers = new Set((newData.customers||[]).map(c=>norm(c.name)));
-  newData.customers = [...(newData.customers||[]),
-    ...(oldData.customers||[]).filter(c=>String(c.id).startsWith('local-') && !haveCustomers.has(norm(c.name)))];
-  const haveProducts = new Set((newData.products||[]).map(p=>codeKey(p.code)));
-  newData.products = [...(newData.products||[]),
-    ...(oldData.products||[]).filter(p=>!haveProducts.has(codeKey(p.code)) &&
-      queue.some(op=>op.type==='entry' && codeKey(op.payload.code)===codeKey(p.code)))];
-  return newData;
-}
-function syncQueue(){
-  if (syncPromise) return syncPromise;
-  if (!queue.length || !navigator.onLine || !session) return Promise.resolve([]);
-  syncing = true;
-  syncPromise = (async () => {
-    let allResults = [];
-    try {
-      const ops = [...queue];
-      const res = await api('sync', {operations:ops});
-      allResults = res.results || [];
-      const done = new Set(allResults.filter(r=>r.ok).map(r=>r.uuid));
-      const errors = allResults.filter(r=>!r.ok);
-      queue = queue.filter(op=>!done.has(op.uuid));
-      if (res.data) { const old=data; data = mergePendingLocal(old, res.data); operator = data.operator; }
-      lastSyncError = errors.length ? errors[0].error : '';
-      if (errors.length) toast(errors[0].error);
-      saveAll(); render();
-    } catch (e) {
-      lastSyncError = 'No se pudo sincronizar';
-    } finally {
-      syncing = false; syncPromise = null; setStatus();
-    }
-    return allResults;
-  })();
-  return syncPromise;
-}
-async function refresh(){
-  if (!navigator.onLine || !session) return;
+  let res;
   try {
-    const res = await api('bootstrap');
-    const old=data; data = mergePendingLocal(old, res.data); operator = data.operator; lastSyncError = '';
-    saveAll(); render();
-  } catch(e) {
-    if (/Sesión/.test(e.message)) logout(false);
-    else lastSyncError = 'No se pudo actualizar';
+    res = await fetch(backendUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+      body: JSON.stringify(body)
+    });
+  } catch (e) {
+    throw new Error('No se pudo conectar con el backend. Revisa la URL y tu conexión.');
   }
-  setStatus();
-}
-function logout(clearConnection=false){
-  session = ''; operator = null; pendingAcknowledged = false;
-  if (clearConnection) connection = {url:'', token:''};
-  saveAll(); render();
-}
-function productByCode(code){ return (data?.products || []).find(p => codeKey(p.code) === codeKey(code)); }
-function customerById(id){ return (data?.customers || []).find(c => String(c.id) === String(id)); }
-function activePayments(){
-  const p = data?.config?.payments || {efectivo:true,tarjeta:true,transferencia:true,fiado:true};
-  return Object.keys(p).filter(k => p[k]);
-}
-function paymentLabel(m){ return {efectivo:'Efectivo',tarjeta:'Tarjeta',transferencia:'Transferencia',fiado:'Fiado'}[m] || m; }
-function dateLabel(iso){
-  const d = new Date(iso + (String(iso).length === 10 ? 'T12:00:00' : ''));
-  return d.toLocaleDateString('es-MX', {weekday:'short', day:'numeric', month:'short', year:'numeric'});
-}
-function reportFor(date){
-  const sales = (data?.sales || []).filter(s => dateOnly(s.date) === date && s.status !== 'cancelada');
-  const direct = {efectivo:0,tarjeta:0,transferencia:0,fiado:0};
-  const byOperator = {};
-  sales.forEach(s => {
-    direct[s.paymentMethod] = (direct[s.paymentMethod] || 0) + s.totalCents;
-    byOperator[s.operatorName] = (byOperator[s.operatorName] || 0) + s.totalCents;
-  });
-  const creditPayments = {efectivo:0,tarjeta:0,transferencia:0};
-  (data?.creditMovements || []).forEach(m => {
-    if (dateOnly(m.date) === date && ['abono','liquidacion'].includes(m.type) && creditPayments[m.paymentMethod] != null) {
-      creditPayments[m.paymentMethod] += m.amountCents;
-    }
-  });
-  const received = {
-    efectivo:direct.efectivo + creditPayments.efectivo,
-    tarjeta:direct.tarjeta + creditPayments.tarjeta,
-    transferencia:direct.transferencia + creditPayments.transferencia
-  };
-  return {
-    date, totalSoldCents:sales.reduce((a,s)=>a+s.totalCents,0), salesCount:sales.length,
-    cancelledCount:(data?.sales || []).filter(s=>dateOnly(s.date)===date && s.status==='cancelada').length,
-    direct, creditPayments, received,
-    receivedTotalCents:received.efectivo + received.tarjeta + received.transferencia,
-    creditNewCents:direct.fiado,
-    creditPendingCents:(data?.customers || []).reduce((a,c)=>a+Math.max(0,c.balanceCents),0),
-    byOperator
-  };
+  let data;
+  try { data = await res.json(); } catch (e) {
+    throw new Error('El backend no respondió como Licencias Caremi. Revisa la URL /exec.');
+  }
+  if (!data.ok) {
+    if (/sesión/i.test(data.error || '')) logout(data.error);
+    throw new Error(data.error || 'Error del servidor');
+  }
+  return data;
 }
 
-function render(){
-  $('#app').classList.remove('hidden');
-  const logged = !!(operator && data);
-  const blocked = licenseBlocked();
-  if (blocked && !['tickets','fiado'].includes(view)) view = 'tickets';
-  $('#topbar').classList.toggle('hidden', !logged);
-  $('#bottomNav').classList.toggle('hidden', !logged);
-  $('#carsusBtn').classList.toggle('hidden', !logged);
-  $('#settingsBtn').classList.toggle('hidden', blocked);
-  $('#syncBtn').classList.toggle('hidden', blocked);
-  $('#bottomNav').classList.toggle('restricted', blocked);
-  if (logged) $('#operatorName').textContent = operator.name;
-  $$('#bottomNav button').forEach(b => {
-    const allowedView = !blocked || ['tickets','fiado'].includes(b.dataset.view);
-    b.classList.toggle('active', b.dataset.view === view);
-    b.classList.toggle('hidden', !allowedView);
-    b.hidden = !allowedView;
-    b.setAttribute('aria-hidden', String(!allowedView));
-    if (!allowedView) b.tabIndex = -1; else b.removeAttribute('tabindex');
-  });
-  setStatus();
-  if (!connection.url || !connection.token) return renderConnection();
-  if (blocked && !pendingAcknowledged) return renderPendingRegistration(logged);
-  if (!logged) return renderLogin();
-  ({vender:renderSale, productos:renderProducts, entradas:renderEntry, fiado:renderCredit,
-    tickets:renderTickets, corte:renderCut, ajustes:renderSettings}[view] || renderSale)();
-  if (blocked) prependLicenseBanner();
+/* ---------- sesión ---------- */
+function showLogin(message) {
+  $('#appView').hidden = true;
+  $('#loginView').hidden = false;
+  $('#loginUrl').value = backendUrl;
+  const err = $('#loginError');
+  err.textContent = message || '';
+  err.hidden = !message;
 }
-function prependLicenseBanner(){
-  const waText = 'Hola Caremi, necesito activar o renovar Tendex de Miscelánea La Nueva. ID de dispositivo: ' + device.deviceId;
-  $('#main').insertAdjacentHTML('afterbegin', `
-    <section class="card license-banner" role="alert">
-      <h2>${licenseTitle()}</h2>
-      <p>${licenseMessage()}</p>
-      <p class="muted">Por ahora solo puedes consultar Tickets y Clientes.</p>
-      <p class="muted">Estado devuelto: ${esc(licenseStatus() || 'sin licencia')} · ${esc(licenseReason() || 'sin diagnóstico')}</p>
-      <div class="row">
-        <a class="btn" href="https://wa.me/${CAREMI_WHATSAPP}?text=${encodeURIComponent(waText)}" target="_blank" rel="noopener">Contactar a Caremi</a>
-        <button class="btn secondary" id="recheckLicenseBanner">Revisar de nuevo</button>
-      </div>
-    </section>`);
-  $('#recheckLicenseBanner').onclick = recheckLicense;
+function logout(message) {
+  session = null;
+  localStorage.removeItem(LS_SESSION);
+  showLogin(message || '');
 }
-async function recheckLicense(){
+async function enterApp() {
+  $('#loginView').hidden = true;
+  $('#appView').hidden = false;
+  await refresh();
+}
+$('#loginForm').addEventListener('submit', async ev => {
+  ev.preventDefault();
+  backendUrl = $('#loginUrl').value.trim();
+  const btn = $('#loginBtn');
+  btn.disabled = true; btn.textContent = 'Entrando…';
   try {
-    if (session) await refresh();
-    else {
-      const res = await api('operators');
-      store.set('operators_cache', res.operators);
-    }
-    if (!licenseBlocked()) pendingAcknowledged = false;
-    render();
-    if (licenseBlocked()) toast(licenseTitle());
-  } catch(e) { toast(e.message); }
-}
-async function copyText(text){
-  try { await navigator.clipboard.writeText(text); toast('ID copiado'); }
-  catch {
-    const ta = document.createElement('textarea');
-    ta.value = text; document.body.appendChild(ta); ta.select();
-    try { document.execCommand('copy'); toast('ID copiado'); } catch { toast(text); }
-    ta.remove();
+    const r = await api('adminLogin', { accessKey: $('#loginKey').value }, false);
+    session = { session: r.session, expiresAt: r.expiresAt };
+    localStorage.setItem(LS_URL, backendUrl);
+    localStorage.setItem(LS_SESSION, JSON.stringify(session));
+    $('#loginKey').value = '';
+    await enterApp();
+  } catch (e) {
+    showLogin(e.message);
+  } finally {
+    btn.disabled = false; btn.textContent = 'Entrar';
   }
-}
-function renderPendingRegistration(logged){
-  $('#topbar').classList.add('hidden');
-  $('#bottomNav').classList.add('hidden');
-  $('#carsusBtn').classList.add('hidden');
-  const waText = 'Hola Caremi, necesito activar o renovar Tendex de Miscelánea La Nueva. '
-    + 'ID de dispositivo: ' + device.deviceId;
-  $('#main').innerHTML = `
-    <section class="login-wrap card">
-      <img class="login-logo" src="assets/tendex-logo.jpg" alt="Tendex — Tu tienda en orden">
-      <h1>${licenseTitle()}</h1>
-      <p>${licenseMessage()}</p>
-      <p class="muted">Por ahora solo puedes consultar Tickets y Clientes.</p>
-      <p class="muted">Estado devuelto: ${esc(licenseStatus() || 'sin licencia')} · ${esc(licenseReason() || 'sin diagnóstico')}</p>
-      <label>ID de dispositivo</label>
-      <div class="device-id">${esc(device.deviceId)}</div>
-      <p><button class="btn secondary block" id="copyDeviceId">Copiar ID</button></p>
-      <p><a class="btn block" href="https://wa.me/${CAREMI_WHATSAPP}?text=${encodeURIComponent(waText)}" target="_blank" rel="noopener">Enviar por WhatsApp a Caremi</a></p>
-      <p><button class="btn ghost block" id="recheckLicense">Revisar de nuevo</button></p>
-      <button class="btn ghost block" id="pendingConsult">${logged ? 'Consultar la tienda' : 'Entrar a consultar'}</button>
-      <div class="footer-credit">Caremi Sistems Technology</div>
-    </section>`;
-  $('#copyDeviceId').onclick = () => copyText(device.deviceId);
-  $('#pendingConsult').onclick = () => { pendingAcknowledged = true; view = 'tickets'; render(); };
-  $('#recheckLicense').onclick = recheckLicense;
-}
-function renderConnection(){
-  $('#main').innerHTML = `
-    <section class="login-wrap card">
-      <img class="login-logo" src="assets/tendex-logo.jpg" alt="Tendex — Tu tienda en orden">
-      <h1>Conectar Tendex</h1>
-      <label>URL de Apps Script</label>
-      <input id="connUrl" inputmode="url" autocomplete="off" placeholder="https://script.google.com/macros/s/.../exec">
-      <label>Token</label>
-      <input id="connToken" type="password" autocomplete="off">
-      <p><button class="btn block" id="connectBtn">Conectar</button></p>
-      <div class="footer-credit">Caremi Sistems Technology</div>
-    </section>`;
-  $('#connectBtn').onclick = async () => {
-    connection = {url:$('#connUrl').value.trim(), token:$('#connToken').value.trim()};
-    try {
-      const res = await api('operators');
-      store.set('operators_cache', res.operators);
-      pendingAcknowledged = false;
-      saveAll(); render();
-    } catch(e) { toast(e.message); }
-  };
-}
-function renderLogin(){
-  const ops = data?.operators || store.get('operators_cache', [
-    {id:'op-jose',name:'José'},{id:'op-alejandra',name:'Alejandra'},{id:'op-fernanda',name:'Fernanda'}
-  ]);
-  if (!selectedOperator && ops.length) selectedOperator = ops[0].id;
-  $('#main').innerHTML = `
-    <section class="login-wrap card">
-      <img class="login-logo" src="assets/tendex-logo.jpg" alt="Tendex — Tu tienda en orden">
-      <div class="operator-grid">
-        ${ops.map(op => `<button class="operator ${op.id===selectedOperator?'active':''}" data-op="${esc(op.id)}">${esc(op.name)}</button>`).join('')}
-      </div>
-      <label>Clave</label>
-      <input id="pin" type="password" inputmode="numeric" autocomplete="current-password">
-      <p><button class="btn block" id="loginBtn">Entrar</button></p>
-      <button class="btn ghost block" id="changeConnection">Cambiar conexión</button>
-      <div class="footer-credit">Caremi Sistems Technology</div>
-    </section>`;
-  $$('.operator').forEach(b => b.onclick = () => { selectedOperator = b.dataset.op; renderLogin(); });
-  $('#changeConnection').onclick = () => logout(true);
-  $('#loginBtn').onclick = async () => {
-    try {
-      const res = await api('login', {operatorId:selectedOperator, pin:$('#pin').value});
-      session = res.session; operator = res.operator; data = res.data;
-      if (licenseBlocked()) pendingAcknowledged = false;
-      store.set('operators_cache', data.operators);
-      saveAll(); view = licenseBlocked() ? 'tickets' : 'vender'; render(); syncQueue();
-    } catch(e) {
-      if (!navigator.onLine && data && operator && operator.id === selectedOperator) render();
-      else toast(e.message);
-    }
-  };
-}
+});
+$('#btnLogout').addEventListener('click', () => logout(''));
+$('#btnRefresh').addEventListener('click', () => refresh().then(() => toast('Actualizado')));
 
-function renderSale(){
-  const quick = (data.products || []).filter(p => p.quick);
-  const total = cart.reduce((a,i)=>a+Math.round(i.priceCents*i.quantity),0);
-  if (!activePayments().includes(paymentMethod)) paymentMethod = activePayments()[0] || 'efectivo';
-  $('#main').innerHTML = `
-    <h1>Vender</h1>
-    <section class="card">
-      <div class="row">
-        <input id="saleSearch" placeholder="Código o nombre" autocomplete="off">
-        <button class="btn" id="scanSale">Escanear</button>
-      </div>
-      <div id="saleResults" class="list" style="margin-top:.8rem"></div>
-      ${quick.length ? `<h3 style="margin-top:1rem">Botones rápidos</h3><div class="quick-grid">
-        ${quick.map(p=>`<button class="quick" data-add="${esc(p.code)}"><strong>${esc(p.name)}</strong>${money(p.salePriceCents)} · ${p.stock} ${esc(p.unit)}</button>`).join('')}
-      </div>` : ''}
-    </section>
-    <section class="card">
-      <h2>Cuenta</h2>
-      ${cart.length ? cart.map((i,idx)=>`
-        <div class="cart-line">
-          <div><strong>${esc(i.name)}</strong><div class="muted">${money(i.priceCents)} ${i.bulk?'/ kg':''}</div></div>
-          <div class="qty">
-            <button data-dec="${idx}">−</button><strong>${i.quantity}</strong><button data-inc="${idx}">+</button>
-          </div>
-          <strong>${money(Math.round(i.priceCents*i.quantity))}</strong>
-        </div>`).join('') : '<p class="muted">Sin productos.</p>'}
-      <div class="row" style="align-items:end;margin-top:1rem">
-        <div><div class="muted">Total</div><div class="big-money">${money(total)}</div></div>
-      </div>
-      <div class="payment-grid">
-        ${activePayments().map(m=>`<button class="payment ${m===paymentMethod?'active':''}" data-pay="${m}">${paymentLabel(m)}</button>`).join('')}
-      </div>
-      ${paymentMethod==='fiado' ? `
-        <label>Cliente</label>
-        <input id="creditCustomer" list="customersList" autocomplete="off">
-        <datalist id="customersList">${(data.customers||[]).map(c=>`<option value="${esc(c.name)}">`).join('')}</datalist>
-        <div id="creditWarning" class="muted" style="margin-top:.5rem"></div>` : ''}
-      <p><button class="btn block" id="checkout" ${!cart.length || licenseBlocked()?'disabled':''}>Cobrar ${money(total)}</button></p>
-    </section>`;
-  const search = $('#saleSearch');
-  search.oninput = () => {
-    const q = norm(search.value);
-    const results = q ? data.products.filter(p => norm(p.code).includes(q) || norm(p.name).includes(q)).slice(0,20) : [];
-    $('#saleResults').innerHTML = results.map(p=>`
-      <div class="item"><div><strong>${esc(p.name)}</strong><div class="muted">${esc(p.code)} · ${p.stock} ${esc(p.unit)}</div></div>
-      <button class="btn secondary" data-add="${esc(p.code)}">${money(p.salePriceCents)}</button></div>`).join('');
-    bindAddButtons();
-  };
-  search.onkeydown = e => {
-    if (e.key !== 'Enter') return;
-    const p = productByCode(search.value.trim());
-    if (p) { addToCart(p); search.value=''; }
-  };
-  $('#scanSale').onclick = () => scanBarcode(code => {
-    const p = productByCode(code);
-    if (p) addToCart(p); else toast('Producto no encontrado: ' + code);
+/* ---------- datos / render ---------- */
+async function refresh() {
+  const [dash, list] = await Promise.all([api('getDashboard'), api('listBusinesses')]);
+  dashboard = dash;
+  businesses = list.businesses || [];
+  renderStats(); renderUpcoming(); renderRecent(); renderBusinesses();
+}
+function renderStats() {
+  const c = dashboard.counts;
+  const stats = [
+    [c.activas, 'Licencias activas'], [c.pruebas, 'En prueba'],
+    [c.vencenPronto, 'Vencen pronto'], [c.vencidas, 'Vencidas'],
+    [money(dashboard.ingresosMes), 'Ingresos del mes'],
+    [c.dispositivosActivos, 'Dispositivos activos']
+  ];
+  $('#stats').innerHTML = stats.map(([n, l]) =>
+    `<div class="stat"><div class="stat-num">${esc(n)}</div><div class="stat-label">${esc(l)}</div></div>`).join('');
+}
+function renderUpcoming() {
+  const rows = dashboard.vencimientosProximos || [];
+  $('#upcoming').innerHTML = rows.length ? rows.map(v => `
+    <div class="mini-row">
+      <div>${esc(v.nombre)}${v.sucursal ? ' · ' + esc(v.sucursal) : ''}
+        <small>${esc(PLANES[v.plan]?.nombre || v.plan)} · ${ESTADOS[v.status] || v.status} · vence ${fmtDate(v.expiresAt)}</small></div>
+      <div class="mini-amount">${v.daysRemaining <= 0 ? 'hoy' : v.daysRemaining + ' días'}</div>
+    </div>`).join('')
+    : '<p class="hint">Ninguna licencia vence en los próximos ' + dashboard.avisoVencimientoDias + ' días.</p>';
+}
+function businessName(id) {
+  const b = businesses.find(x => x.businessId === id);
+  return b ? b.nombre + (b.sucursal ? ' · ' + b.sucursal : '') : '';
+}
+function renderRecent() {
+  const rows = dashboard.pagosRecientes || [];
+  $('#recentPayments').innerHTML = rows.length ? rows.map(p => `
+    <div class="mini-row">
+      <div>${esc(p.concepto || 'Pago')}<small>${esc(businessName(p.businessId))} · ${fmtDate(p.fecha || p.creadoEn)}${p.metodo ? ' · ' + esc(p.metodo) : ''}</small></div>
+      <div class="mini-amount">${money(p.monto)}</div>
+    </div>`).join('')
+    : '<p class="hint">Todavía no hay pagos registrados.</p>';
+}
+function diasTexto(l) {
+  if (l.daysRemaining === null || l.daysRemaining === undefined) return '—';
+  if (l.status === 'vencida') return 'vencida';
+  if (l.daysRemaining < 0) return 'en gracia';
+  if (l.daysRemaining === 0) return 'vence hoy';
+  return l.daysRemaining + (l.daysRemaining === 1 ? ' día' : ' días');
+}
+function renderBusinesses() {
+  const q = $('#search').value.trim().toLowerCase();
+  const filter = $('#statusFilter').value;
+  const visible = businesses.filter(b => {
+    const text = (b.nombre + ' ' + b.sucursal + ' ' + b.contacto + ' ' + b.telefono).toLowerCase();
+    if (q && !text.includes(q)) return false;
+    if (filter && !b.licenses.some(l => l.status === filter)) return false;
+    return true;
   });
-  $$('[data-pay]').forEach(b => b.onclick = () => { paymentMethod = b.dataset.pay; renderSale(); });
-  $$('[data-inc]').forEach(b => b.onclick = () => { cart[+b.dataset.inc].quantity = roundQty(cart[+b.dataset.inc].quantity + (cart[+b.dataset.inc].bulk ? .1 : 1)); renderSale(); });
-  $$('[data-dec]').forEach(b => b.onclick = () => {
-    const i = +b.dataset.dec;
-    cart[i].quantity = roundQty(cart[i].quantity - (cart[i].bulk ? .1 : 1));
-    if (cart[i].quantity <= 0) cart.splice(i,1);
-    renderSale();
-  });
-  const cc = $('#creditCustomer');
-  if (cc) cc.oninput = () => {
-    const c = (data.customers||[]).find(x=>norm(x.name)===norm(cc.value));
-    $('#creditWarning').innerHTML = c && c.balanceCents > 0
-      ? `<span class="badge amber">Ya debe ${money(c.balanceCents)}</span>` : '';
-  };
-  $('#checkout').onclick = checkout;
-  bindAddButtons();
-}
-function bindAddButtons(){ $$('[data-add]').forEach(b => b.onclick = () => addToCart(productByCode(b.dataset.add))); }
-function roundQty(n){ return Math.round(n*1000)/1000; }
-function addToCart(p){
-  if (!p) return;
-  if (p.bulk) {
-    openModal('Cantidad en kilos', `
-      <p><strong>${esc(p.name)}</strong> · ${money(p.salePriceCents)} / kg</p>
-      <label>Kilos</label><input id="bulkQty" type="number" min="0.001" step="0.001" value="0.500">
-      <p><button class="btn block" id="bulkAdd">Agregar</button></p>`);
-    $('#bulkAdd').onclick = () => {
-      const qty = Number($('#bulkQty').value);
-      if (!(qty > 0)) return toast('Cantidad no válida');
-      pushCart(p, qty); closeModal(); renderSale();
-    };
-  } else { pushCart(p, 1); renderSale(); }
-}
-function pushCart(p, qty){
-  const found = cart.find(i=>i.code===p.code);
-  if (found) found.quantity = roundQty(found.quantity + qty);
-  else cart.push({code:p.code,name:p.name,priceCents:p.salePriceCents,quantity:qty,bulk:p.bulk,unit:p.unit});
-}
-async function checkout(){
-  const total = cart.reduce((a,i)=>a+Math.round(i.priceCents*i.quantity),0);
-  const customerName = paymentMethod === 'fiado' ? $('#creditCustomer').value.trim() : '';
-  if (paymentMethod === 'fiado' && !customerName) return toast('Falta el cliente');
-  const existing = (data.customers||[]).find(c=>norm(c.name)===norm(customerName));
-  const limit = data.config.creditLimitCents;
-  if (paymentMethod === 'fiado' && limit != null && (existing?.balanceCents || 0) + total > limit) {
-    return toast('Se rebasa el límite de fiado');
-  }
-  const items = cart.map(i=>({code:i.code,quantity:i.quantity}));
-  let localSale = null;
-  const op = queueOperation('sale', {
-    date:today(), paymentMethod, customerName, customerId:existing?.id || '', items
-  }, queued => {
-    localSale = {
-      uuid:queued.uuid, folio:0, date:today(), createdAt:queued.createdAt,
-      operatorId:operator.id, operatorName:operator.name, customer:customerName,
-      paymentMethod, totalCents:total, status:'activa',
-      items:cart.map(i=>({code:i.code,name:i.name,quantity:i.quantity,priceCents:i.priceCents,amountCents:Math.round(i.priceCents*i.quantity)}))
-    };
-    data.sales.push(localSale);
-    cart.forEach(i=>{ const p=productByCode(i.code); if(p) p.stock = roundQty(p.stock - i.quantity); });
-    if (paymentMethod === 'fiado') {
-      let c = existing;
-      if (!c) { c = {id:'local-'+queued.uuid,name:customerName,phone:'',balanceCents:0}; data.customers.push(c); }
-      const prev = c.balanceCents; c.balanceCents += total;
-      data.creditMovements.push({uuid:queued.uuid+'-cargo',date:today(),createdAt:queued.createdAt,customerId:c.id,customerName:c.name,type:'cargo',amountCents:total,paymentMethod:'fiado',operatorName:operator.name,saleUuid:queued.uuid,previousBalanceCents:prev,newBalanceCents:c.balanceCents,note:''});
-    }
-  });
-  if (!op) return;
-  cart = [];
-  if (navigator.onLine) {
-    await syncQueue();
-    localSale = (data.sales || []).find(s => s.uuid === op.uuid) || localSale;
-    const resultSale = (data.sales || []).find(s => s.uuid === op.uuid);
-    if (resultSale && resultSale.folio) localSale = resultSale;
-  }
-  renderSale();
-  showTicket(localSale);
-}
-
-function expiryBadge(p){
-  if (!p.refrigerated || !p.expiry) return '';
-  const days = Math.ceil((new Date(p.expiry+'T12:00:00') - new Date(today()+'T12:00:00'))/86400000);
-  if (days < 0) return '<span class="badge red">Caducó</span>';
-  if (days <= data.config.expiryWarningDays) return `<span class="badge amber">Caduca en ${days} día(s)</span>`;
-  return '';
-}
-function renderProducts(){
-  $('#main').innerHTML = `
-    <h1>Productos</h1>
-    <section class="card">
-      <input id="productSearch" placeholder="Código o nombre" autocomplete="off">
-      <div class="muted" style="margin-top:.6rem">${data.products.length} producto(s)</div>
-    </section>
-    <section class="card"><div id="productList" class="list"></div></section>`;
-  const draw = () => {
-    const q = norm($('#productSearch').value);
-    const list = data.products.filter(p=>!q || norm(p.code).includes(q) || norm(p.name).includes(q)).slice(0,200);
-    $('#productList').innerHTML = list.length ? list.map(p=>`
-      <div class="item">
+  $('#businesses').innerHTML = visible.map(b => `
+    <article class="business ${b.activo ? '' : 'inactive'}">
+      <div class="business-head">
         <div>
-          <strong>${esc(p.name)}</strong> ${expiryBadge(p)}
-          ${p.stock <= data.config.lowStockThreshold ? '<span class="badge amber">Existencias bajas</span>' : ''}
-          <div class="muted">${esc(p.code)} · ${p.stock} ${esc(p.unit)} · Venta ${money(p.salePriceCents)}</div>
-          <div>Precio actual de compra: <strong>${p.purchasePriceCents == null ? 'Pendiente' : money(p.purchasePriceCents)}</strong></div>
+          <h3>${esc(b.nombre)}${b.sucursal ? ' · ' + esc(b.sucursal) : ''}${b.activo ? '' : ' (desactivado)'}</h3>
+          <div class="business-meta">${[b.contacto, b.telefono, b.email].filter(Boolean).map(esc).join(' · ') || 'Sin contacto'}</div>
         </div>
-        <div class="row" style="flex:0 0 auto">
-          ${isAdmin()
-            ? `<button class="btn secondary" data-edit-product="${esc(p.code)}">Ajustar</button>`
-            : `<button class="btn secondary" data-provider="${esc(p.code)}">El proveedor cambió el precio</button>
-               <button class="btn ghost" data-notify="${esc(p.code)}">Avisar a Alejandra</button>`}
+        <div class="license-actions">
+          <button class="btn btn-sm" data-act="edit-business" data-b="${b.businessId}">Editar negocio</button>
+          <button class="btn btn-sm" data-act="new-license" data-b="${b.businessId}">+ Licencia</button>
+          ${b.activo
+            ? `<button class="btn btn-sm btn-danger" data-act="deactivate-business" data-b="${b.businessId}">Desactivar</button>`
+            : `<button class="btn btn-sm" data-act="activate-business" data-b="${b.businessId}">Reactivar</button>`}
         </div>
-      </div>`).join('') : '<p class="muted">Sin productos.</p>';
-    $$('[data-edit-product]').forEach(b=>b.onclick=()=>editProduct(productByCode(b.dataset.editProduct)));
-    $$('[data-provider]').forEach(b=>b.onclick=()=>providerChanged(productByCode(b.dataset.provider)));
-    $$('[data-notify]').forEach(b=>b.onclick=()=>notifyAlejandra(productByCode(b.dataset.notify)));
-  };
-  $('#productSearch').oninput = draw;
-  draw();
+      </div>
+      ${b.licenses.length ? b.licenses.map(l => licenseHtml(b, l)).join('')
+        : '<p class="hint" style="margin-top:12px">Sin licencia. Agrega una con “+ Licencia”.</p>'}
+    </article>`).join('');
+  const empty = $('#emptyState');
+  empty.hidden = visible.length > 0;
+  empty.textContent = businesses.length
+    ? 'Ningún negocio coincide con la búsqueda o el filtro.'
+    : 'Todavía no hay negocios. Crea el primero con “+ Nuevo negocio”.';
 }
-function providerChanged(p){
-  openModal('El proveedor cambió el precio', `
-    <p><strong>${esc(p.name)}</strong></p>
-    <p>Precio actual de compra: <strong>${p.purchasePriceCents == null ? 'Pendiente' : money(p.purchasePriceCents)}</strong></p>
-    <label>Nuevo precio de compra</label>
-    <input id="proposedPurchase" type="number" min="0" step="0.01">
-    <p><button class="btn block" id="notifyBtn">Avisar a Alejandra</button></p>`);
-  $('#notifyBtn').onclick = () => {
-    queueOperation('notifyPrice', {code:p.code, proposedPurchasePriceCents:cents($('#proposedPurchase').value)});
-    closeModal(); toast('Aviso registrado');
-  };
-}
-function notifyAlejandra(p){
-  queueOperation('notifyPrice', {code:p.code});
-  toast('Aviso registrado');
-}
-function editProduct(p){
-  openModal('Ajustar producto', `
-    <label>Nombre</label><input id="epName" value="${esc(p.name)}">
-    <div class="grid two">
-      <div><label>Precio de venta</label><input id="epSale" type="number" min="0" step="0.01" value="${pesos(p.salePriceCents)}"></div>
-      <div><label>Precio de compra</label><input id="epPurchase" type="number" min="0" step="0.01" value="${p.purchasePriceCents==null?'':pesos(p.purchasePriceCents)}"></div>
+function licenseHtml(b, l) {
+  const activos = l.devices.filter(d => d.estado === 'activo').length;
+  return `
+  <div class="license">
+    <div class="license-top">
+      <span class="plan">${esc(PLANES[l.plan]?.nombre || l.plan)}</span>
+      <span class="badge ${l.status}">${ESTADOS[l.status] || l.status}</span>
+      ${l.periodo ? `<span class="hint">${esc(l.periodo)}</span>` : ''}
     </div>
-    <div class="switch-row"><span>Botón rápido</span><input id="epQuick" type="checkbox" ${p.quick?'checked':''}></div>
-    <div class="switch-row"><span>Granel / peso</span><input id="epBulk" type="checkbox" ${p.bulk?'checked':''}></div>
-    <div class="switch-row"><span>Refrigerado</span><input id="epRefrigerated" type="checkbox" ${p.refrigerated?'checked':''}></div>
-    <label>Caducidad próxima</label><input id="epExpiry" type="date" value="${esc(p.expiry || '')}">
-    <p><button class="btn block" id="epSave" ${licenseBlocked() ? 'disabled' : ''}>Guardar</button></p>
-    <hr style="border-color:var(--line)">
-    <h3>Existencias: ${p.stock} ${esc(p.unit)}</h3>
-    <div class="grid two">
-      <div><label>Ajuste (+ / −)</label><input id="stockQty" type="number" step="0.001"></div>
-      <div><label>Motivo</label><input id="stockReason" placeholder="Merma, daño, conteo..."></div>
+    <div class="license-data">
+      <div><small>Vence</small>${fmtDate(l.expiresAt)} (${diasTexto(l)})</div>
+      <div><small>Dispositivos</small>${activos} de ${l.deviceLimit}</div>
+      <div><small>Precio</small>${money(l.precioMensual)}/mes · ${money(l.precioAnual)}/año</div>
+      <div><small>Gracia</small>${l.graceDays} días${l.graceUntil ? ' · hasta ' + fmtDate(l.graceUntil) : ''}</div>
     </div>
-    <p><button class="btn secondary block" id="stockSave" ${licenseBlocked() ? 'disabled' : ''}>Registrar ajuste</button></p>`);
-  $('#epSave').onclick = () => {
-    const payload = {
-      code:p.code, name:$('#epName').value.trim(), salePriceCents:cents($('#epSale').value),
-      purchasePriceCents:$('#epPurchase').value === '' ? null : cents($('#epPurchase').value),
-      quick:$('#epQuick').checked, bulk:$('#epBulk').checked,
-      refrigerated:$('#epRefrigerated').checked, expiry:$('#epExpiry').value
-    };
-    queueOperation('productUpdate', payload, () => Object.assign(p, {
-      name:payload.name, salePriceCents:payload.salePriceCents, purchasePriceCents:payload.purchasePriceCents,
-      quick:payload.quick, bulk:payload.bulk, unit:payload.bulk?'kg':'pieza',
-      refrigerated:payload.refrigerated, expiry:payload.expiry
-    }));
-    closeModal(); renderProducts();
-  };
-  $('#stockSave').onclick = () => {
-    const quantity = Number($('#stockQty').value), reason = $('#stockReason').value.trim();
-    if (!quantity || !reason) return toast('Falta cantidad o motivo');
-    queueOperation('stockAdjust', {code:p.code, quantity, reason}, () => { p.stock = roundQty(p.stock + quantity); });
-    closeModal(); renderProducts();
-  };
-}
-
-function renderEntry(){
-  if (!entryDraft) {
-    $('#main').innerHTML = `
-      <h1>Entradas</h1>
-      <section class="card">
-        <button class="btn block" id="scanEntry">Escanear código de barras</button>
-        <label>Código</label>
-        <div class="row"><input id="entryCode" autocomplete="off"><button class="btn secondary" id="entryContinue">Continuar</button></div>
-      </section>`;
-    $('#scanEntry').onclick = () => scanBarcode(code => { entryDraft = draftFromCode(code); renderEntry(); });
-    $('#entryContinue').onclick = () => {
-      const code = $('#entryCode').value.trim();
-      if (!code) return toast('Falta el código');
-      entryDraft = draftFromCode(code); renderEntry();
-    };
-    return;
-  }
-  const p = entryDraft;
-  const existing = productByCode(p.code);
-  $('#main').innerHTML = `
-    <h1>Entrada</h1>
-    <section class="card">
-      <div class="muted">${esc(p.code)}${existing ? ' · Existencias: ' + existing.stock + ' ' + esc(existing.unit) : ' · Producto nuevo'}</div>
-      <label>Nombre</label><input id="enName" value="${esc(p.name)}">
-      <div class="grid two">
-        <div><label>Unidades</label><input id="enUnits" type="number" min="0.001" step="0.001" value="${p.units || ''}"></div>
-        <div><label>Proveedor</label><input id="enSupplier" value="${esc(p.supplier || '')}"></div>
-        <div><label>Precio de venta</label><input id="enSale" type="number" min="0" step="0.01" value="${p.salePriceCents==null?'':pesos(p.salePriceCents)}"></div>
-        <div><label>Precio de compra</label><input id="enPurchase" type="number" min="0" step="0.01" value="${p.purchasePriceCents==null?'':pesos(p.purchasePriceCents)}"></div>
-      </div>
-      ${existing ? `<p>Precio actual de compra: <strong>${existing.purchasePriceCents==null?'Pendiente':money(existing.purchasePriceCents)}</strong></p>` : ''}
-      <div class="switch-row"><span>Granel / peso</span><input id="enBulk" type="checkbox" ${p.bulk?'checked':''}></div>
-      <div class="switch-row"><span>Botón rápido</span><input id="enQuick" type="checkbox" ${p.quick?'checked':''}></div>
-      <div class="switch-row"><span>Refrigerado</span><input id="enRefrigerated" type="checkbox" ${p.refrigerated?'checked':''}></div>
-      <div id="expiryWrap" class="${p.refrigerated?'':'hidden'}">
-        <label>Caducidad</label><input id="enExpiry" type="date" value="${esc(p.expiry || '')}">
-      </div>
-      <p><button class="btn block" id="enSave" ${licenseBlocked()?'disabled':''}>Guardar entrada</button></p>
-      <button class="btn ghost block" id="enCancel">Cancelar</button>
-    </section>`;
-  $('#enRefrigerated').onchange = e => $('#expiryWrap').classList.toggle('hidden', !e.target.checked);
-  $('#enCancel').onclick = () => { entryDraft = null; renderEntry(); };
-  $('#enSave').onclick = async () => {
-    const payload = {
-      date:today(), code:p.code, name:$('#enName').value.trim(), units:Number($('#enUnits').value),
-      supplier:$('#enSupplier').value.trim(),
-      salePriceCents:$('#enSale').value === '' ? null : cents($('#enSale').value),
-      purchasePriceCents:$('#enPurchase').value === '' ? null : cents($('#enPurchase').value),
-      bulk:$('#enBulk').checked, quick:$('#enQuick').checked,
-      refrigerated:$('#enRefrigerated').checked, expiry:$('#enExpiry').value
-    };
-    if (!payload.name || !(payload.units > 0)) return toast('Falta nombre o unidades');
-    if (!existing && payload.salePriceCents == null) return toast('Falta el precio de venta');
-    if (payload.refrigerated && !payload.expiry) return toast('Falta la caducidad');
-    queueOperation('entry', payload, () => {
-      let product = productByCode(payload.code);
-      if (!product) {
-        product = {code:payload.code,name:payload.name,salePriceCents:payload.salePriceCents,purchasePriceCents:payload.purchasePriceCents,stock:0,unit:payload.bulk?'kg':'pieza',bulk:payload.bulk,quick:payload.quick,refrigerated:payload.refrigerated,expiry:payload.expiry};
-        data.products.push(product);
-      }
-      product.name = payload.name;
-      product.code = payload.code;
-      product.supplier = payload.supplier;
-      product.stock = roundQty(product.stock + payload.units);
-      if (isAdmin() && payload.salePriceCents != null) product.salePriceCents = payload.salePriceCents;
-      if (payload.purchasePriceCents != null) product.purchasePriceCents = payload.purchasePriceCents;
-      product.bulk = payload.bulk; product.unit = payload.bulk ? 'kg' : product.unit;
-      product.quick = payload.quick; product.refrigerated = payload.refrigerated;
-      if (payload.expiry) product.expiry = payload.expiry;
-    });
-    const priceChanged = !!existing && (
-      (payload.purchasePriceCents != null && payload.purchasePriceCents !== existing.purchasePriceCents) ||
-      (payload.salePriceCents != null && payload.salePriceCents !== existing.salePriceCents));
-    entryDraft = null;
-    if (navigator.onLine) await syncQueue();
-    toast(priceChanged && !isAdmin() ? 'Entrada guardada · aviso de precio enviado a Alejandra'
-      : payload.purchasePriceCents == null ? 'Entrada guardada · compra pendiente' : 'Entrada guardada');
-    renderEntry();
-  };
-}
-function draftFromCode(code){
-  const p = productByCode(code);
-  return p ? {...p, code:String(code), units:'', supplier:p.supplier || ''} : {
-    code, name:'', units:'', supplier:'', salePriceCents:null, purchasePriceCents:null,
-    bulk:false, quick:false, refrigerated:false, expiry:''
-  };
-}
-
-function renderCredit(){
-  const pending = (data.customers||[]).filter(c=>c.balanceCents>0).sort((a,b)=>b.balanceCents-a.balanceCents);
-  const settled = (data.customers||[]).filter(c=>c.balanceCents<=0);
-  $('#main').innerHTML = `
-    <h1>Clientes</h1>
-    <section class="card">
-      <div class="muted">Por recibir</div>
-      <div class="big-money">${money(pending.reduce((a,c)=>a+c.balanceCents,0))}</div>
-    </section>
-    <section class="card"><h2>Pendientes</h2><div class="list">
-      ${pending.length ? pending.map(c=>`
-        <div class="item"><div><strong>${esc(c.name)}</strong><div class="muted">${money(c.balanceCents)}</div></div>
-        <div class="row" style="flex:0 0 auto">
-          <button class="btn secondary" data-history="${esc(c.id)}">Movimientos</button>
-          ${licenseBlocked() ? '' : `<button class="btn" data-abono="${esc(c.id)}">Abonar</button>`}
-        </div></div>`).join('') : '<p class="muted">Sin saldos pendientes.</p>'}
-    </div></section>
-    ${settled.length ? `<section class="card"><h2>Al corriente</h2><div class="list">
-      ${settled.map(c=>`<div class="item"><div><strong>${esc(c.name)}</strong> <span class="badge green">Liquidado</span></div>
-      <button class="btn secondary" data-history="${esc(c.id)}">Movimientos</button></div>`).join('')}
-    </div></section>` : ''}`;
-  $$('[data-abono]').forEach(b=>b.onclick=()=>abonoModal(customerById(b.dataset.abono)));
-  $$('[data-history]').forEach(b=>b.onclick=()=>creditHistory(customerById(b.dataset.history)));
-}
-function abonoModal(c){
-  let method = 'efectivo';
-  openModal('Abonar o liquidar', `
-    <p><strong>${esc(c.name)}</strong> · Saldo ${money(c.balanceCents)}</p>
-    <label>Monto</label><input id="abonoAmount" type="number" min="0.01" step="0.01" value="${pesos(c.balanceCents)}">
-    <div class="payment-grid" style="grid-template-columns:repeat(3,1fr);margin-top:1rem">
-      ${['efectivo','tarjeta','transferencia'].map(m=>`<button class="payment ${m===method?'active':''}" data-abono-pay="${m}">${paymentLabel(m)}</button>`).join('')}
+    <div class="license-actions">
+      ${l.status !== 'prueba' && l.status !== 'activa'
+        ? `<button class="btn btn-sm btn-primary" data-act="trial" data-b="${b.businessId}" data-l="${l.licenseId}">Activar prueba 15 días</button>` : ''}
+      <button class="btn btn-sm btn-primary" data-act="extend" data-b="${b.businessId}" data-l="${l.licenseId}">Extender / cobrar</button>
+      <button class="btn btn-sm" data-act="payment" data-b="${b.businessId}" data-l="${l.licenseId}">Registrar pago</button>
+      <button class="btn btn-sm" data-act="devices" data-b="${b.businessId}" data-l="${l.licenseId}">Dispositivos (${activos}/${l.deviceLimit})</button>
+      <button class="btn btn-sm" data-act="edit-license" data-b="${b.businessId}" data-l="${l.licenseId}">Editar licencia</button>
+      ${l.status === 'suspendida'
+        ? `<button class="btn btn-sm" data-act="reactivate" data-b="${b.businessId}" data-l="${l.licenseId}">Reactivar</button>`
+        : `<button class="btn btn-sm btn-danger" data-act="suspend" data-b="${b.businessId}" data-l="${l.licenseId}">Suspender</button>`}
+      <button class="btn btn-sm" data-act="history" data-b="${b.businessId}" data-l="${l.licenseId}">Historial</button>
     </div>
-    <p><button class="btn block" id="abonoSave">Registrar pago</button></p>`);
-  $$('[data-abono-pay]').forEach(b=>b.onclick=()=>{ method=b.dataset.abonoPay; $$('[data-abono-pay]').forEach(x=>x.classList.toggle('active',x===b)); });
-  $('#abonoSave').onclick = async () => {
-    const amount = cents($('#abonoAmount').value);
-    if (!(amount > 0) || amount > c.balanceCents) return toast('Monto no válido');
-    let receipt = null;
-    const op = queueOperation('abono', {
-      date:today(), customerId:c.id, customerName:c.name, amountCents:amount, paymentMethod:method
-    }, queued => {
-      const prev = c.balanceCents;
-      c.balanceCents -= amount;
-      receipt = {
-        uuid:queued.uuid, date:today(), createdAt:queued.createdAt, customerId:c.id, customerName:c.name,
-        type:c.balanceCents===0?'liquidacion':'abono', amountCents:amount, paymentMethod:method,
-        operatorName:operator.name, previousBalanceCents:prev, newBalanceCents:c.balanceCents
-      };
-      data.creditMovements.push(receipt);
-    });
-    if (!op) return;
-    if (navigator.onLine) await syncQueue();
-    closeModal(); renderCredit(); showPaymentReceipt(receipt);
-  };
+  </div>`;
 }
-function creditHistory(c){
-  const moves = (data.creditMovements||[]).filter(m=>m.customerId===c.id).slice().reverse();
-  openModal(c.name, `
-    <p>Saldo: <strong>${money(c.balanceCents)}</strong> ${c.balanceCents<=0?'<span class="badge green">Liquidado</span>':''}</p>
-    <div class="list">${moves.length ? moves.map(m=>`
-      <div class="item"><div><strong>${m.type==='cargo'?'Cargo':m.type==='liquidacion'?'Liquidación':m.type==='abono'?'Abono':'Ajuste'}</strong>
-      <div class="muted">${dateLabel(m.date)} · ${esc(m.operatorName)}${m.paymentMethod?' · '+paymentLabel(m.paymentMethod):''}</div>
-      <div class="muted">Saldo: ${money(m.previousBalanceCents)} → ${money(m.newBalanceCents)}</div></div>
-      <strong>${money(m.amountCents)}</strong></div>`).join('') : '<p class="muted">Sin movimientos.</p>'}</div>`);
+$('#search').addEventListener('input', renderBusinesses);
+$('#statusFilter').addEventListener('change', renderBusinesses);
+
+function findBusiness(id) { return businesses.find(b => b.businessId === id); }
+function findLicense(bid, lid) {
+  const b = findBusiness(bid);
+  return b ? b.licenses.find(l => l.licenseId === lid) : null;
 }
 
-function renderTickets(){
-  const cutoff = new Date(today()+'T12:00:00'); cutoff.setDate(cutoff.getDate()-6);
-  const recent = (data.sales||[]).filter(s=>new Date(dateOnly(s.date)+'T12:00:00')>=cutoff).slice().sort((a,b)=>(b.folio||0)-(a.folio||0) || String(b.createdAt).localeCompare(String(a.createdAt)));
-  $('#main').innerHTML = `
-    <h1>Tickets</h1>
-    <section class="card">
-      <div class="grid three">
-        <div><label>Mes</label><input id="ticketMonth" type="month"></div>
-        <div><label>Cliente</label><input id="ticketCustomer"></div>
-        <div><label>Fecha</label><input id="ticketDate" type="date"></div>
-      </div>
-      <p><button class="btn secondary block" id="ticketSearch">Buscar</button></p>
-    </section>
-    <section class="card"><h2>Recientes</h2><div id="ticketList" class="list"></div></section>`;
-  const draw = list => {
-    $('#ticketList').innerHTML = list.length ? list.map(s=>`
-      <div class="item"><div><strong>${ticketTitle(s)}</strong>
-      ${s.status==='cancelada'?'<span class="badge red">Cancelada</span>':''}
-      <div class="muted">${dateLabel(s.date)} · ${esc(s.operatorName)}${s.customer?' · '+esc(s.customer):''} · ${paymentLabel(s.paymentMethod)}</div></div>
-      <div class="row" style="flex:0 0 auto"><strong>${money(s.totalCents)}</strong>
-      <button class="btn secondary" data-ticket="${esc(s.uuid)}">Ver</button></div></div>`).join('')
-      : '<p class="muted">Sin tickets.</p>';
-    $$('[data-ticket]').forEach(b=>b.onclick=()=>{
-      const sale = (data.sales||[]).find(s=>s.uuid===b.dataset.ticket) || window._ticketResults?.find(s=>s.uuid===b.dataset.ticket);
-      if (sale) showTicket(sale);
-    });
-  };
-  draw(recent);
-  $('#ticketSearch').onclick = async () => {
-    const filters = {month:$('#ticketMonth').value, customer:$('#ticketCustomer').value.trim(), date:$('#ticketDate').value};
-    try {
-      const res = await api('tickets', filters);
-      window._ticketResults = res.tickets.slice().reverse();
-      draw(window._ticketResults);
-    } catch(e) {
-      const list = (data.sales||[]).filter(s =>
-        (!filters.month || dateOnly(s.date).slice(0,7)===filters.month) &&
-        (!filters.date || dateOnly(s.date)===filters.date) &&
-        (!filters.customer || norm(s.customer).includes(norm(filters.customer)))
-      ).slice().reverse();
-      window._ticketResults = list; draw(list);
-    }
-  };
+/* ---------- modal ---------- */
+function openModal(title, html) {
+  $('#modalTitle').textContent = title;
+  $('#modalBody').innerHTML = html;
+  $('#modalBackdrop').hidden = false;
+  const first = $('#modalBody input, #modalBody select, #modalBody textarea, #modalBody button');
+  if (first) first.focus();
 }
-function showTicket(sale){
-  openModal('Ticket', `
-    <div class="ticket">
-      <img src="assets/logo-tienda.jpg" alt="Miscelánea La Nueva">
-      <h2 style="text-align:center">${ticketTitle(sale)}</h2>
-      <p style="text-align:center">${dateLabel(sale.date)}<br>Atendió ${esc(sale.operatorName)}${sale.customer?' · Cliente: '+esc(sale.customer):''}</p>
-      <hr>
-      ${(sale.items||[]).map(i=>`<div class="row"><span>${esc(i.name)} × ${i.quantity}</span><strong>${money(i.amountCents)}</strong></div>`).join('')}
-      <hr>
-      <div class="row"><strong>Total · ${paymentLabel(sale.paymentMethod)}</strong><strong>${money(sale.totalCents)}</strong></div>
-      ${sale.status==='cancelada'?`<p style="color:#b42318"><strong>Venta cancelada por ${esc(sale.cancelledBy)}: ${esc(sale.cancelReason)}</strong></p>`:''}
-      <p style="text-align:center">¡Gracias por su compra!<br><small>Tendex · Caremi Sistems Technology</small></p>
-    </div>
-    <p><button class="btn block" id="shareTicket">Enviar ticket por WhatsApp</button></p>
-    ${isAdmin() && sale.status!=='cancelada' && !licenseBlocked() ? '<button class="btn danger block" id="cancelSale">Cancelar venta</button>' : ''}`);
-  $('#shareTicket').onclick = async () => sharePng(await ticketPng(sale), 'ticket-' + (sale.folio || sale.uuid) + '.png');
-  const cancel = $('#cancelSale');
-  if (cancel) cancel.onclick = () => {
-    openModal('Cancelar venta', `
-      <label>Motivo</label><input id="cancelReason">
-      <p><button class="btn danger block" id="cancelConfirm">Cancelar venta</button></p>`);
-    $('#cancelConfirm').onclick = () => {
-      const reason = $('#cancelReason').value.trim();
-      if (!reason) return toast('Falta el motivo');
-      queueOperation('cancelSale', {saleUuid:sale.uuid, reason}, () => {
-        sale.status='cancelada'; sale.cancelledBy=operator.name; sale.cancelReason=reason;
-        (sale.items||[]).forEach(i=>{ const p=productByCode(i.code); if(p) p.stock=roundQty(p.stock+i.quantity); });
-        if (sale.paymentMethod==='fiado') {
-          const c=(data.customers||[]).find(x=>norm(x.name)===norm(sale.customer));
-          if(c) c.balanceCents=Math.max(0,c.balanceCents-sale.totalCents);
-        }
-      });
-      closeModal(); render();
-    };
-  };
-}
-function showPaymentReceipt(m){
-  openModal('Comprobante de pago', `
-    <div class="ticket">
-      <img src="assets/logo-tienda.jpg" alt="Miscelánea La Nueva">
-      <h2 style="text-align:center">${m.newBalanceCents===0?'Cuenta liquidada':'Abono de fiado'}</h2>
-      <p style="text-align:center">${dateLabel(m.date)}<br>Cliente: ${esc(m.customerName)}<br>Atendió ${esc(m.operatorName)}</p>
-      <hr>
-      <div class="row"><span>Saldo anterior</span><strong>${money(m.previousBalanceCents)}</strong></div>
-      <div class="row"><span>Pago · ${paymentLabel(m.paymentMethod)}</span><strong>${money(m.amountCents)}</strong></div>
-      <div class="row"><span>Saldo restante</span><strong>${money(m.newBalanceCents)}</strong></div>
-      <p style="text-align:center"><small>Tendex · Caremi Sistems Technology</small></p>
-    </div>
-    <p><button class="btn block" id="shareReceipt">Enviar comprobante por WhatsApp</button></p>`);
-  $('#shareReceipt').onclick = async () => sharePng(await receiptPng(m), 'comprobante-fiado.png');
-}
+function closeModal() { $('#modalBackdrop').hidden = true; $('#modalBody').innerHTML = ''; }
+$('#modalClose').addEventListener('click', closeModal);
+$('#modalBackdrop').addEventListener('click', ev => { if (ev.target.id === 'modalBackdrop') closeModal(); });
+document.addEventListener('keydown', ev => { if (ev.key === 'Escape') closeModal(); });
 
-function renderCut(){
-  const notifications = data.notifications || [];
-  const date = renderCut.date || today();
-  const r = reportFor(date);
-  $('#main').innerHTML = `
-    <h1>Corte</h1>
-    <section class="card">
-      <label>Día del corte</label><input id="cutDate" type="date" value="${date}">
-      <div class="grid two" style="margin-top:1rem">
-        <div class="card" style="margin:0"><div class="muted">Efectivo esperado</div><div class="money">${money(r.received.efectivo)}</div></div>
-        <div class="card" style="margin:0"><div class="muted">Ventas del día</div><div class="money">${money(r.totalSoldCents)}</div><div class="muted">${r.salesCount} venta(s)</div></div>
-      </div>
-      <div class="grid three" style="margin-top:1rem">
-        <div class="card" style="margin:0"><div class="muted">Tarjeta</div><div class="money">${money(r.received.tarjeta)}</div></div>
-        <div class="card" style="margin:0"><div class="muted">Transferencia</div><div class="money">${money(r.received.transferencia)}</div></div>
-        <div class="card" style="margin:0"><div class="muted">Fiado por recibir</div><div class="money">${money(r.creditPendingCents)}</div></div>
-      </div>
-    </section>
-    <section class="card">
-      <h2>Contar y cerrar</h2>
-      <label>Efectivo contado en caja</label><input id="countedCash" type="number" min="0" step="0.01" value="0.00">
-      <div id="cutDifference" class="muted" style="margin-top:.6rem"></div>
-      <label>Nota</label><input id="cutNote">
-      <p><button class="btn block" id="saveCut" ${licenseBlocked()?'disabled':''}>Guardar corte</button></p>
-    </section>
-    ${isAdmin() && (data.alerts||[]).length ? `
-    <section class="card">
-      <h2>Alertas de precio</h2>
-      <div class="list">
-        ${(data.alerts||[]).map(a=>`<button class="item item-button" data-alert="${esc(a.id)}"><span><strong>${esc(a.message)}</strong><span class="muted block">${dateLabel(a.date)} · ${esc(a.operatorName)}</span></span><span>›</span></button>`).join('')}
-      </div>
-    </section>` : ''}
-    ${!isAdmin() && notifications.length ? `
-    <section class="card">
-      <h2>Actualizaciones de precio</h2>
-      <div class="list">
-        ${notifications.map(n=>`<button class="item item-button" data-notification="${esc(n.id)}"><span><strong>${esc(n.message)}</strong><span class="muted block">${dateLabel(n.date)}</span></span><span>›</span></button>`).join('')}
-      </div>
-    </section>` : ''}
-    ${isAdmin() ? `
-    <section class="card">
-      <h2>Reporte de ventas</h2>
-      <div class="muted">Vendido el ${dateLabel(date)}</div>
-      <div class="big-money">${money(r.totalSoldCents)}</div>
-      <div class="list">
-        <div class="item"><span>Efectivo</span><strong>${money(r.direct.efectivo)}</strong></div>
-        <div class="item"><span>Tarjeta</span><strong>${money(r.direct.tarjeta)}</strong></div>
-        <div class="item"><span>Transferencia</span><strong>${money(r.direct.transferencia)}</strong></div>
-        <div class="item"><span>Fiado</span><strong>${money(r.direct.fiado)}</strong></div>
-      </div>
-      <h3 style="margin-top:1rem">Dinero recibido en realidad</h3>
-      <div class="big-money positive">${money(r.receivedTotalCents)}</div>
-      <div class="list">
-        <div class="item"><span>En efectivo</span><strong>${money(r.received.efectivo)}</strong></div>
-        <div class="item"><span>Con tarjeta</span><strong>${money(r.received.tarjeta)}</strong></div>
-        <div class="item"><span>Por transferencia</span><strong>${money(r.received.transferencia)}</strong></div>
-        <div class="item"><span>Abonos de fiado</span><strong>${money(r.creditPayments.efectivo+r.creditPayments.tarjeta+r.creditPayments.transferencia)}</strong></div>
-      </div>
-      <h3 style="margin-top:1rem">Dinero por recibir</h3>
-      <div class="big-money negative">${money(r.creditPendingCents)}</div>
-      ${Object.keys(r.byOperator).length ? `<h3>Ventas por operador</h3><div class="list">
-        ${Object.entries(r.byOperator).map(([name,total])=>`<div class="item"><span>${esc(name)}</span><strong>${money(total)}</strong></div>`).join('')}
-      </div>` : ''}
-    </section>` : ''}`;
-  $('#cutDate').onchange = e => { renderCut.date = e.target.value; renderCut(); };
-  const updateDiff = () => {
-    const diff = cents($('#countedCash').value) - r.received.efectivo;
-    $('#cutDifference').innerHTML = diff === 0 ? '<span class="badge green">Caja cuadrada</span>'
-      : `<span class="badge ${diff>0?'amber':'red'}">${diff>0?'Sobran':'Faltan'} ${money(Math.abs(diff))}</span>`;
-  };
-  $$('[data-alert]').forEach(b=>b.onclick=()=>{
-    const a=(data.alerts||[]).find(x=>x.id===b.dataset.alert);
-    if (a) openPriceAlert(a);
-  });
-  $$('[data-notification]').forEach(b=>b.onclick=()=>{
-    const n = notifications.find(x=>x.id===b.dataset.notification);
-    if (n) showPriceNotification(n);
-  });
-  $('#countedCash').oninput = updateDiff; updateDiff();
-  $('#saveCut').onclick = () => {
-    queueOperation('cut', {date, countedCashCents:cents($('#countedCash').value), note:$('#cutNote').value.trim()});
-    toast('Corte guardado');
-  };
-}
-
-function renderSettings(){
-  const cfg = data.config;
-  const lic = data.license;
-  const alerts = data.alerts || [];
-  const notifications = data.notifications || [];
-  const expiryAlerts = data.products.filter(p=>{
-    if(!p.refrigerated || !p.expiry) return false;
-    const days=Math.ceil((new Date(p.expiry+'T12:00:00')-new Date(today()+'T12:00:00'))/86400000);
-    return days <= cfg.expiryWarningDays;
-  });
-  $('#main').innerHTML = `
-    <h1>Ajustes</h1>
-    <section class="card">
-      <h2>${esc(operator.name)}</h2>
-      <label>Clave actual</label><input id="currentPin" type="password" inputmode="numeric">
-      <label>Clave nueva</label><input id="newPin" type="password" inputmode="numeric">
-      <p><button class="btn secondary block" id="changePin">Cambiar mi clave</button></p>
-      ${licenseBlocked() ? `<div class="muted">${licenseStatus() === 'pendiente' ? 'Registro pendiente.' : licenseStatus() === 'suspendida' ? 'Servicio suspendido.' : 'Servicio vencido.'}</div>
-      <p><a class="btn block" href="https://wa.me/${CAREMI_WHATSAPP}?text=${encodeURIComponent('Hola Caremi, necesito ayuda con el servicio de Tendex de Miscelánea La Nueva. ID de dispositivo: ' + device.deviceId)}" target="_blank" rel="noopener">Contactar a Caremi</a></p>` : ''}
-      <label>ID de dispositivo</label>
-      <div class="device-id">${esc(device.deviceId)}</div>
-      <p><button class="btn ghost block" id="copyDeviceIdSettings">Copiar ID</button></p>
-    </section>
-    ${isAdmin() ? `
-    <section class="card">
-      <h2>Alertas</h2>
-      <div class="list">
-        ${expiryAlerts.map(p=>`<div class="item"><span>${esc(p.name)} · caduca ${dateLabel(p.expiry)}</span>${expiryBadge(p)}</div>`).join('')}
-        ${alerts.map(a=>`<button class="item item-button" data-alert="${esc(a.id)}"><span><strong>${esc(a.message)}</strong><span class="muted block">${dateLabel(a.date)} · ${esc(a.operatorName)}</span></span><span>›</span></button>`).join('')}
-        ${!alerts.length && !expiryAlerts.length ? '<p class="muted">Sin alertas pendientes.</p>' : ''}
-      </div>
-    </section>
-    <section class="card">
-      <h2>Configuración del negocio</h2>
-      ${['efectivo','tarjeta','transferencia','fiado'].map(m=>`
-        <div class="switch-row"><span>${paymentLabel(m)}</span><input type="checkbox" id="pay-${m}" ${cfg.payments[m]?'checked':''}></div>`).join('')}
-      <div class="switch-row"><span>Vender sin existencias</span><input type="checkbox" id="sellWithoutStock" ${cfg.sellWithoutStock?'checked':''}></div>
-      <label>Límite de fiado por cliente</label>
-      <input id="creditLimit" type="number" min="0" step="0.01" value="${cfg.creditLimitCents==null?'':pesos(cfg.creditLimitCents)}" placeholder="Sin límite">
-      <div class="grid two">
-        <div><label>Días de aviso de caducidad</label><input id="expiryDays" type="number" min="0" value="${cfg.expiryWarningDays}"></div>
-        <div><label>Existencias bajas desde</label><input id="lowStock" type="number" min="0" step="0.001" value="${cfg.lowStockThreshold}"></div>
-      </div>
-      <p><button class="btn block" id="saveSettings" ${licenseBlocked() ? 'disabled' : ''}>Guardar configuración</button></p>
-    </section>
-    <section class="card">
-      <h2>Claves</h2>
-      ${(data.operators||[]).map(op=>`
-        <div class="item"><strong>${esc(op.name)}</strong>
-        <button class="btn secondary" data-reset-pin="${esc(op.id)}" data-name="${esc(op.name)}">Restablecer</button></div>`).join('')}
-    </section>` : ''}`;
-  $('#copyDeviceIdSettings').onclick = () => copyText(device.deviceId);
-  $('#changePin').onclick = () => {
-    queueOperation('changePin', {currentPin:$('#currentPin').value, newPin:$('#newPin').value});
-    toast('Clave actualizada');
-  };
-  if (!isAdmin()) return;
-  $$('[data-alert]').forEach(b=>b.onclick=()=>{
-    const a = (data.alerts || []).find(x=>x.id===b.dataset.alert);
-    if (a) openPriceAlert(a);
-  });
-  $('#saveSettings').onclick = () => {
-    const payload = {
-      payments:Object.fromEntries(['efectivo','tarjeta','transferencia','fiado'].map(m=>[m,$('#pay-'+m).checked])),
-      sellWithoutStock:$('#sellWithoutStock').checked,
-      creditLimitCents:$('#creditLimit').value==='' ? null : cents($('#creditLimit').value),
-      expiryWarningDays:Number($('#expiryDays').value),
-      lowStockThreshold:Number($('#lowStock').value)
-    };
-    queueOperation('settings', payload, () => Object.assign(data.config, payload));
-    toast('Configuración guardada');
-  };
-  $$('[data-reset-pin]').forEach(b=>b.onclick=()=>{
-    openModal('Restablecer clave', `
-      <p><strong>${esc(b.dataset.name)}</strong></p>
-      <label>Clave nueva</label><input id="resetPinValue" type="password" inputmode="numeric">
-      <p><button class="btn block" id="resetPinSave">Guardar</button></p>`);
-    $('#resetPinSave').onclick=()=>{
-      queueOperation('resetPin', {operatorId:b.dataset.resetPin, newPin:$('#resetPinValue').value});
-      closeModal(); toast('Clave restablecida');
-    };
-  });
-}
-
-
-function openPriceAlert(a){
-  const p = productByCode(a.code);
-  if (!p) return toast('Producto no encontrado');
-  const d = a.data || {};
-  const sale = d.proposedSalePriceCents != null ? d.proposedSalePriceCents : p.salePriceCents;
-  const purchase = d.purchasePriceCents != null ? d.purchasePriceCents :
-    (d.proposedPurchasePriceCents != null ? d.proposedPurchasePriceCents : p.purchasePriceCents);
-  const entryUnits = d.units != null ? Number(d.units) : '';
-  openModal('Revisar precio', `
-    <p><strong>${esc(p.name)}</strong> <span class="muted">${esc(p.code)}</span></p>
-    <div class="muted">${esc(a.message)} · ${dateLabel(a.date)} · ${esc(a.operatorName)}</div>
-    <label>Nombre</label><input id="paName" value="${esc(p.name)}">
-    <div class="grid two">
-      <div><label>Precio de venta</label><input id="paSale" type="number" min="0" step="0.01" value="${pesos(sale)}"></div>
-      <div><label>Precio de compra</label><input id="paPurchase" type="number" min="0" step="0.01" value="${purchase==null?'':pesos(purchase)}"></div>
-      <div><label>Unidades de la entrada</label><input id="paUnits" type="number" min="0" step="0.001" value="${entryUnits}"></div>
-      <div><label>Existencias actuales</label><input value="${p.stock} ${esc(p.unit)}" disabled></div>
-    </div>
-    <div class="switch-row"><span>Botón rápido</span><input id="paQuick" type="checkbox" ${p.quick?'checked':''}></div>
-    <div class="switch-row"><span>Granel / peso</span><input id="paBulk" type="checkbox" ${p.bulk?'checked':''}></div>
-    <div class="switch-row"><span>Refrigerado</span><input id="paRefrigerated" type="checkbox" ${p.refrigerated?'checked':''}></div>
-    <label>Caducidad próxima</label><input id="paExpiry" type="date" value="${esc(d.expiry || p.expiry || '')}">
-    <p><button class="btn block" id="paSave" ${licenseBlocked() ? 'disabled' : ''}>Guardar y resolver</button></p>
-    <button class="btn ghost block" id="paResolve">Resolver sin cambios</button>`);
-  const resolve = () => {
-    queueOperation('resolveAlert', {alertId:a.id}, () => {
-      data.alerts = (data.alerts || []).filter(x=>x.id!==a.id);
-    }, {allowExpired:true});
-  };
-  $('#paResolve').onclick = () => { resolve(); closeModal(); renderSettings(); };
-  $('#paSave').onclick = () => {
-    const payload = {
-      code:p.code, name:$('#paName').value.trim(), salePriceCents:cents($('#paSale').value),
-      purchasePriceCents:$('#paPurchase').value === '' ? null : cents($('#paPurchase').value),
-      quick:$('#paQuick').checked, bulk:$('#paBulk').checked,
-      refrigerated:$('#paRefrigerated').checked, expiry:$('#paExpiry').value
-    };
-    if (!payload.name) return toast('Falta el nombre');
-    queueOperation('productUpdate', payload, () => Object.assign(p, {
-      name:payload.name, salePriceCents:payload.salePriceCents, purchasePriceCents:payload.purchasePriceCents,
-      quick:payload.quick, bulk:payload.bulk, unit:payload.bulk?'kg':'pieza',
-      refrigerated:payload.refrigerated, expiry:payload.expiry
-    }));
-    if (entryUnits !== '') {
-      const nextUnits = Number($('#paUnits').value);
-      const delta = roundQty(nextUnits - Number(entryUnits));
-      if (delta) {
-        queueOperation('stockAdjust', {code:p.code, quantity:delta, reason:'Ajuste de unidades desde alerta de precio'},
-          () => { p.stock = roundQty(p.stock + delta); });
-      }
-    }
-    resolve();
-    closeModal(); renderSettings(); toast('Precio actualizado');
-  };
-}
-function showPriceNotification(n){
-  const d = n.data || {};
-  const p = productByCode(n.code);
-  const label = d.field === 'compra' ? 'Precio de compra' : 'Precio de venta';
-  openModal('Actualización de precio', `
-    <p><strong>${esc(p ? p.name : n.message)}</strong></p>
-    <div class="list">
-      <div class="item"><span>${label} anterior</span><strong>${d.previousPriceCents==null?'Pendiente':money(d.previousPriceCents)}</strong></div>
-      <div class="item"><span>${label} actual</span><strong>${d.priceCents==null?'Pendiente':money(d.priceCents)}</strong></div>
-    </div>
-    <div class="muted">${dateLabel(n.date)} · ${esc(n.operatorName)}</div>
-    <p><button class="btn block" id="notificationOk">Entendido</button></p>`);
-  queueOperation('markNotificationRead', {notificationId:n.id}, () => {
-    data.notifications = (data.notifications || []).filter(x=>x.id!==n.id);
-  }, {allowExpired:true});
-  $('#notificationOk').onclick = () => { closeModal(); renderCut(); };
-}
-
-function openModal(title, html){
-  $('#modalRoot').innerHTML = `
-    <div class="modal-backdrop" id="modalBackdrop">
-      <section class="modal" role="dialog" aria-modal="true">
-        <div class="modal-head"><h2>${esc(title)}</h2><button class="close" id="modalClose">×</button></div>
-        ${html}
-      </section>
-    </div>`;
-  $('#modalClose').onclick = closeModal;
-  $('#modalBackdrop').onclick = e => { if (e.target.id === 'modalBackdrop') closeModal(); };
-}
-function closeModal(){
-  if (window._scanStream) {
-    window._scanStream.getTracks().forEach(t=>t.stop());
-    window._scanStream = null;
-  }
-  $('#modalRoot').innerHTML = '';
-}
-
-async function scanBarcode(onCode){
-  if (licenseBlocked()) { toast(licenseTitle() + ' · contacta a Caremi'); return; }
-  openModal('Escanear', `
-    <video id="scannerVideo" class="scanner" autoplay playsinline muted></video>
-    <label>Código</label>
-    <div class="row"><input id="manualCode" autocomplete="off"><button class="btn" id="manualCodeBtn">Usar</button></div>`);
-  $('#manualCodeBtn').onclick = () => {
-    const code = $('#manualCode').value.trim();
-    if (!code) return;
-    closeModal(); onCode(code);
-  };
-  if (!navigator.mediaDevices?.getUserMedia) {
-    toast('Cámara no disponible en este dispositivo');
-    return;
-  }
+async function submitForm(form, fn) {
+  const btn = form.querySelector('[type="submit"]');
+  if (btn) btn.disabled = true;
   try {
-    const stream = await navigator.mediaDevices.getUserMedia({video:{facingMode:{ideal:'environment'}}, audio:false});
-    window._scanStream = stream;
-    const video = $('#scannerVideo');
-    if (!video) { stream.getTracks().forEach(t=>t.stop()); return; }
-    video.srcObject = stream;
-    if (!('BarcodeDetector' in window)) {
-      toast('Este navegador no lee códigos; captura el código manualmente');
-      return;
-    }
-    const detector = new BarcodeDetector({formats:['ean_13','ean_8','upc_a','upc_e','code_128','code_39','qr_code']});
-    const tick = async () => {
-      if (!window._scanStream) return;
-      try {
-        const codes = await detector.detect(video);
-        if (codes.length && codes[0].rawValue) {
-          const code = codes[0].rawValue;
-          closeModal(); onCode(code); return;
-        }
-      } catch {}
-      requestAnimationFrame(tick);
-    };
-    video.onloadedmetadata = () => tick();
-  } catch(e) {
-    toast('No se pudo abrir la cámara');
-  }
-}
-
-function loadImage(src){
-  return new Promise((resolve,reject)=>{
-    const img = new Image();
-    img.onload = () => resolve(img);
-    img.onerror = reject;
-    img.src = src;
-  });
-}
-async function makePng(draw, height){
-  const canvas = document.createElement('canvas');
-  canvas.width = 900; canvas.height = height;
-  const ctx = canvas.getContext('2d');
-  ctx.fillStyle = '#ffffff'; ctx.fillRect(0,0,canvas.width,canvas.height);
-  ctx.fillStyle = '#111111'; ctx.strokeStyle = '#999999';
-  try {
-    const logo = await loadImage('assets/logo-tienda.jpg');
-    const w = 620, h = w * logo.height / logo.width;
-    ctx.drawImage(logo, (900-w)/2, 35, w, h);
-  } catch {}
-  draw(ctx);
-  return new Promise(resolve=>canvas.toBlob(resolve,'image/png'));
-}
-function canvasLine(ctx,y){ ctx.beginPath(); ctx.setLineDash([8,7]); ctx.moveTo(55,y); ctx.lineTo(845,y); ctx.stroke(); ctx.setLineDash([]); }
-async function ticketPng(sale){
-  const height = 620 + (sale.items||[]).length*58;
-  return makePng(ctx=>{
-    let y = 310;
-    ctx.textAlign='center'; ctx.font='bold 44px Arial';
-    ctx.fillText(ticketTitle(sale),450,y); y+=48;
-    ctx.font='30px Arial'; ctx.fillStyle='#555';
-    ctx.fillText(dateLabel(sale.date),450,y); y+=40;
-    ctx.fillText('Atendió ' + sale.operatorName + (sale.customer ? ' · Cliente: '+sale.customer : ''),450,y); y+=35;
-    ctx.fillStyle='#111'; canvasLine(ctx,y); y+=52;
-    (sale.items||[]).forEach(i=>{
-      ctx.textAlign='left'; ctx.font='31px Arial';
-      ctx.fillText(i.name + ' × ' + i.quantity,55,y);
-      ctx.textAlign='right'; ctx.font='bold 31px Arial'; ctx.fillText(money(i.amountCents),845,y);
-      y+=58;
-    });
-    canvasLine(ctx,y); y+=58;
-    ctx.textAlign='left'; ctx.font='bold 38px Arial';
-    ctx.fillText('Total · ' + paymentLabel(sale.paymentMethod),55,y);
-    ctx.textAlign='right'; ctx.fillText(money(sale.totalCents),845,y); y+=58;
-    if (sale.status==='cancelada') {
-      ctx.textAlign='center'; ctx.fillStyle='#b42318'; ctx.font='bold 29px Arial';
-      ctx.fillText('Venta cancelada: ' + sale.cancelReason,450,y); y+=45; ctx.fillStyle='#111';
-    }
-    ctx.textAlign='center'; ctx.font='30px Arial'; ctx.fillText('¡Gracias por su compra!',450,y); y+=42;
-    ctx.font='24px Arial'; ctx.fillStyle='#555'; ctx.fillText('Tendex · Caremi Sistems Technology',450,y);
-  }, height);
-}
-async function receiptPng(m){
-  return makePng(ctx=>{
-    let y=310;
-    ctx.textAlign='center'; ctx.font='bold 44px Arial';
-    ctx.fillText(m.newBalanceCents===0?'Cuenta liquidada':'Abono de fiado',450,y); y+=50;
-    ctx.font='30px Arial'; ctx.fillStyle='#555';
-    ctx.fillText(dateLabel(m.date),450,y); y+=42;
-    ctx.fillText('Cliente: '+m.customerName,450,y); y+=42;
-    ctx.fillText('Atendió '+m.operatorName,450,y); y+=35;
-    ctx.fillStyle='#111'; canvasLine(ctx,y); y+=62;
-    const rows=[
-      ['Saldo anterior',money(m.previousBalanceCents)],
-      ['Pago · '+paymentLabel(m.paymentMethod),money(m.amountCents)],
-      ['Saldo restante',money(m.newBalanceCents)]
-    ];
-    rows.forEach(([a,b])=>{
-      ctx.textAlign='left'; ctx.font='32px Arial'; ctx.fillText(a,55,y);
-      ctx.textAlign='right'; ctx.font='bold 32px Arial'; ctx.fillText(b,845,y); y+=62;
-    });
-    canvasLine(ctx,y); y+=55;
-    ctx.textAlign='center'; ctx.font='24px Arial'; ctx.fillStyle='#555';
-    ctx.fillText('Tendex · Caremi Sistems Technology',450,y);
-  }, 760);
-}
-async function sharePng(blob, filename){
-  if (!blob) return toast('No se pudo generar la imagen');
-  const file = new File([blob], filename, {type:'image/png'});
-  try {
-    if (navigator.canShare && navigator.canShare({files:[file]})) {
-      await navigator.share({files:[file]});
-      return;
-    }
-    throw new Error('share-files-unsupported');
-  } catch(e) {
-    if (e && e.name === 'AbortError') return;
-    const a = document.createElement('a');
-    a.href = URL.createObjectURL(blob); a.download = filename; a.click();
-    setTimeout(()=>URL.revokeObjectURL(a.href), 3000);
-    toast('Se descargó la imagen para adjuntarla en WhatsApp');
-  }
-}
-
-function openCarsus(){
-  const topics = ['Vender','Productos','Entradas','Fiado','Tickets','Corte','Operadores','Otro problema'];
-  let topic = view === 'vender' ? 'Vender' : topics.includes(view[0].toUpperCase()+view.slice(1)) ? view[0].toUpperCase()+view.slice(1) : 'Otro problema';
-  openModal('Carsus · Ayuda', `
-    <img class="carsus-modal-img" src="assets/carsus.webp" alt="Carsus, la hormiga de ayuda">
-    <div class="help-topics">
-      ${topics.map(t=>`<button data-topic="${t}" class="${t===topic?'active':''}">${t}</button>`).join('')}
-    </div>
-    <label>Describe el problema</label>
-    <textarea id="helpText" rows="4" maxlength="300"></textarea>
-    <p><button class="btn block" id="helpWhatsapp">Enviar por WhatsApp</button></p>`);
-  $$('[data-topic]').forEach(b=>b.onclick=()=>{
-    topic=b.dataset.topic;
-    $$('[data-topic]').forEach(x=>x.classList.toggle('active',x===b));
-  });
-  $('#helpWhatsapp').onclick=()=>{
-    const description = $('#helpText').value.trim();
-    if (!description) return toast('Describe el problema');
-    const text = `Hola, soy ${operator.name} de Miscelánea La Nueva. Tengo un problema en Tendex (${topic}): ${description}`;
-    window.open('https://wa.me/' + CAREMI_WHATSAPP + '?text=' + encodeURIComponent(text), '_blank');
-  };
-}
-
-function bindChrome(){
-  $$('#bottomNav button').forEach(b=>b.onclick=()=>{ if (licenseBlocked() && !['tickets','fiado'].includes(b.dataset.view)) { toast(licenseTitle()); return; } view=b.dataset.view; render(); });
-  $('#settingsBtn').onclick=()=>{ if (licenseBlocked()) { toast(licenseTitle()); return; } view='ajustes'; render(); };
-  $('#logoutBtn').onclick=()=>logout(false);
-  $('#syncBtn').onclick=async()=>{ await syncQueue(); await refresh(); };
-  $('#carsusBtn').onclick=openCarsus;
-  window.addEventListener('online', ()=>{ setStatus(); syncQueue(); });
-  window.addEventListener('offline', setStatus);
-}
-async function init(){
-  bindChrome();
-  render();
-  setTimeout(()=>$('#splash').classList.add('hidden'), 1400);
-  if ('serviceWorker' in navigator) {
-    try { const reg = await navigator.serviceWorker.register('sw.js'); if (reg.update) reg.update(); } catch {}
-  }
-  if (session && navigator.onLine) {
-    await syncQueue();
+    await fn(new FormData(form));
+    closeModal();
     await refresh();
+  } catch (e) {
+    toast(e.message, true);
+    if (btn) btn.disabled = false;
   }
 }
-document.addEventListener('DOMContentLoaded', init);
+function planOptions(selected) {
+  return Object.entries(PLANES).map(([key, p]) =>
+    `<option value="${key}" ${key === selected ? 'selected' : ''}>${p.nombre} — ${money(p.mensual)}/mes · ${money(p.anual)}/año · ${p.dispositivos} disp.</option>`).join('');
+}
+function businessFields(b = {}) {
+  return `
+    <div class="form-grid">
+      <label class="full">Nombre del negocio *
+        <input name="nombre" required value="${esc(b.nombre || '')}" placeholder="Miscelánea La Nueva"></label>
+      <label>Sucursal <input name="sucursal" value="${esc(b.sucursal || '')}"></label>
+      <label>Contacto <input name="contacto" value="${esc(b.contacto || '')}"></label>
+      <label>Teléfono <input name="telefono" inputmode="tel" value="${esc(b.telefono || '')}"></label>
+      <label>Email <input name="email" type="email" value="${esc(b.email || '')}"></label>
+      <label class="full">Notas <textarea name="notas">${esc(b.notas || '')}</textarea></label>
+    </div>`;
+}
+const businessPayload = fd => ({
+  nombre: fd.get('nombre').trim(), sucursal: fd.get('sucursal').trim(),
+  contacto: fd.get('contacto').trim(), telefono: fd.get('telefono').trim(),
+  email: fd.get('email').trim(), notas: fd.get('notas').trim()
+});
+
+/* ---------- acciones ---------- */
+$('#btnNewBusiness').addEventListener('click', () => {
+  openModal('Nuevo negocio', `
+    <form id="f">
+      ${businessFields()}
+      <label>Paquete <select name="plan">${planOptions('negocio')}</select></label>
+      <label class="check"><input type="checkbox" name="trial" checked> Activar prueba de 15 días al crear</label>
+      <div class="modal-actions">
+        <button class="btn" type="button" onclick="document.querySelector('#modalBackdrop').hidden=true">Cancelar</button>
+        <button class="btn btn-primary" type="submit">Crear negocio</button>
+      </div>
+    </form>`);
+  $('#f').addEventListener('submit', ev => {
+    ev.preventDefault();
+    submitForm(ev.target, async fd => {
+      const r = await api('saveBusiness', businessPayload(fd));
+      const lic = await api('saveLicense', { businessId: r.business.businessId, plan: fd.get('plan') });
+      if (fd.get('trial')) await api('activateTrial', { licenseId: lic.license.licenseId });
+      toast(fd.get('trial') ? 'Negocio creado con prueba de 15 días' : 'Negocio creado');
+    });
+  });
+});
+
+function editBusiness(b) {
+  openModal('Editar negocio', `
+    <form id="f">${businessFields(b)}
+      <div class="modal-actions">
+        <button class="btn btn-primary" type="submit">Guardar</button>
+      </div>
+    </form>`);
+  $('#f').addEventListener('submit', ev => {
+    ev.preventDefault();
+    submitForm(ev.target, async fd => {
+      await api('saveBusiness', { businessId: b.businessId, activo: b.activo, ...businessPayload(fd) });
+      toast('Negocio guardado');
+    });
+  });
+}
+function newLicense(b) {
+  openModal('Nueva licencia — ' + b.nombre, `
+    <form id="f">
+      <label>Paquete <select name="plan">${planOptions('negocio')}</select></label>
+      <label>Límite de dispositivos (vacío = el del paquete)
+        <input name="deviceLimit" type="number" min="1" step="1"></label>
+      <label class="check"><input type="checkbox" name="trial" checked> Activar prueba de 15 días</label>
+      <div class="modal-actions"><button class="btn btn-primary" type="submit">Crear licencia</button></div>
+    </form>`);
+  $('#f').addEventListener('submit', ev => {
+    ev.preventDefault();
+    submitForm(ev.target, async fd => {
+      const payload = { businessId: b.businessId, plan: fd.get('plan') };
+      if (fd.get('deviceLimit')) payload.deviceLimit = Number(fd.get('deviceLimit'));
+      const lic = await api('saveLicense', payload);
+      if (fd.get('trial')) await api('activateTrial', { licenseId: lic.license.licenseId });
+      toast('Licencia creada');
+    });
+  });
+}
+function editLicense(b, l) {
+  const toLocal = iso => iso ? iso.slice(0, 10) : '';
+  openModal('Editar licencia — ' + b.nombre, `
+    <form id="f">
+      <div class="form-grid">
+        <label class="full">Paquete <select name="plan">${planOptions(l.plan)}</select></label>
+        <label>Límite de dispositivos
+          <input name="deviceLimit" type="number" min="1" step="1" value="${l.deviceLimit}" required></label>
+        <label>Días de gracia
+          <input name="graceDays" type="number" min="0" step="1" value="${l.graceDays}" required></label>
+        <label>Precio mensual <input name="precioMensual" type="number" min="0" step="1" value="${l.precioMensual}"></label>
+        <label>Precio anual <input name="precioAnual" type="number" min="0" step="1" value="${l.precioAnual}"></label>
+        <label>Inicio <input name="startsAt" type="date" value="${toLocal(l.startsAt)}"></label>
+        <label>Vencimiento <input name="expiresAt" type="date" value="${toLocal(l.expiresAt)}"></label>
+        <label class="full">Notas <textarea name="notas">${esc(l.notas || '')}</textarea></label>
+      </div>
+      <p class="hint">En Plus el límite es configurable; en Esencial y Negocio normalmente es el del paquete.</p>
+      <div class="modal-actions"><button class="btn btn-primary" type="submit">Guardar licencia</button></div>
+    </form>`);
+  $('#f').addEventListener('submit', ev => {
+    ev.preventDefault();
+    submitForm(ev.target, async fd => {
+      await api('saveLicense', {
+        licenseId: l.licenseId, plan: fd.get('plan'),
+        deviceLimit: Number(fd.get('deviceLimit')), graceDays: Number(fd.get('graceDays')),
+        precioMensual: Number(fd.get('precioMensual')), precioAnual: Number(fd.get('precioAnual')),
+        startsAt: fd.get('startsAt') ? fd.get('startsAt') + 'T12:00:00.000Z' : '',
+        expiresAt: fd.get('expiresAt') ? fd.get('expiresAt') + 'T12:00:00.000Z' : '',
+        notas: fd.get('notas')
+      });
+      toast('Licencia guardada');
+    });
+  });
+}
+function extendLicense(b, l) {
+  const requestId = newRequestId();
+  openModal('Extender / cobrar — ' + b.nombre, `
+    <form id="f">
+      <div class="segmented">
+        <label><input type="radio" name="period" value="mensual" checked>
+          Mensual<small>${money(l.precioMensual)} · +1 mes</small></label>
+        <label><input type="radio" name="period" value="anual">
+          Anual<small>${money(l.precioAnual)} · +12 meses</small></label>
+      </div>
+      <p class="hint">Vence actualmente: ${fmtDate(l.expiresAt)}. La extensión corre desde el vencimiento vigente o desde hoy si ya venció.</p>
+      <div class="form-grid">
+        <label>Monto cobrado <input name="amount" type="number" min="0" step="1" value="${l.precioMensual}"></label>
+        <label>Método
+          <select name="method">
+            <option value="">—</option><option>efectivo</option><option>transferencia</option>
+            <option>tarjeta</option><option>otro</option>
+          </select></label>
+        <label class="full">Referencia <input name="reference" placeholder="Folio o nota del pago"></label>
+      </div>
+      <label class="check"><input type="checkbox" name="withPayment" checked> Registrar el pago</label>
+      <div class="modal-actions"><button class="btn btn-primary" type="submit">Extender licencia</button></div>
+    </form>`);
+  const form = $('#f');
+  form.querySelectorAll('[name="period"]').forEach(radio => radio.addEventListener('change', () => {
+    form.amount.value = radio.value === 'anual' ? l.precioAnual : l.precioMensual;
+  }));
+  form.addEventListener('submit', ev => {
+    ev.preventDefault();
+    submitForm(form, async fd => {
+      const payload = { licenseId: l.licenseId, period: fd.get('period'), requestId };
+      payload.payment = fd.get('withPayment')
+        ? { amount: Number(fd.get('amount')), method: fd.get('method'), reference: fd.get('reference') }
+        : false;
+      const r = await api('extendLicense', payload);
+      toast(r.duplicate ? 'Esa extensión ya estaba registrada' :
+        'Licencia extendida hasta el ' + fmtDate(r.license.expiresAt));
+    });
+  });
+}
+function recordPayment(b, l) {
+  const requestId = newRequestId();
+  openModal('Registrar pago — ' + b.nombre, `
+    <form id="f">
+      <div class="form-grid">
+        <label>Monto <input name="amount" type="number" min="0" step="1" required></label>
+        <label>Método
+          <select name="method">
+            <option value="">—</option><option>efectivo</option><option>transferencia</option>
+            <option>tarjeta</option><option>otro</option>
+          </select></label>
+        <label class="full">Concepto <input name="concept" required placeholder="Instalación, mensualidad…"></label>
+        <label class="full">Referencia <input name="reference"></label>
+      </div>
+      <p class="hint">Este pago solo se registra; no mueve el vencimiento. Para cobrar y extender usa “Extender / cobrar”.</p>
+      <div class="modal-actions"><button class="btn btn-primary" type="submit">Registrar pago</button></div>
+    </form>`);
+  $('#f').addEventListener('submit', ev => {
+    ev.preventDefault();
+    submitForm(ev.target, async fd => {
+      const r = await api('recordPayment', {
+        licenseId: l.licenseId, amount: Number(fd.get('amount')), method: fd.get('method'),
+        concept: fd.get('concept'), reference: fd.get('reference'), requestId
+      });
+      toast(r.duplicate ? 'Ese pago ya estaba registrado' : 'Pago registrado');
+    });
+  });
+}
+function devicesModal(b, l) {
+  const others = businesses.flatMap(x => x.licenses
+    .filter(o => o.licenseId !== l.licenseId)
+    .map(o => ({ id: o.licenseId, label: x.nombre + (x.sucursal ? ' · ' + x.sucursal : '') +
+      ' — ' + (PLANES[o.plan]?.nombre || o.plan) })));
+  openModal('Dispositivos — ' + b.nombre, `
+    <p class="hint">Plan ${esc(PLANES[l.plan]?.nombre || l.plan)}: ${l.devices.filter(d => d.estado === 'activo').length} de ${l.deviceLimit} dispositivos activos. El código de instalación lo muestra Tendex en el celular del cliente.</p>
+    <div>${l.devices.length ? l.devices.map(d => `
+      <div class="device-row">
+        <div>
+          <span class="${d.estado === 'revocado' ? 'revoked' : ''}"><strong>${esc(d.label || 'Sin etiqueta')}</strong></span>
+          <div class="mono">${esc(d.deviceId)}</div>
+          <small class="hint">${d.estado} · registrado ${fmtDate(d.registradoEn)} · última validación ${fmtDateTime(d.ultimaValidacion)}</small>
+        </div>
+        <div class="license-actions">
+          ${d.estado === 'activo' ? `<button class="btn btn-sm btn-danger" data-dev="revoke" data-id="${esc(d.deviceId)}">Revocar</button>` : ''}
+          ${others.length ? `<button class="btn btn-sm" data-dev="transfer" data-id="${esc(d.deviceId)}">Transferir…</button>` : ''}
+        </div>
+      </div>`).join('') : '<p class="hint">Sin dispositivos registrados.</p>'}
+    </div>
+    <form id="f" style="margin-top:16px">
+      <div class="form-grid">
+        <label class="full">Código de instalación del dispositivo *
+          <input name="deviceId" required placeholder="Pega aquí el código que te mandó el cliente"></label>
+        <label class="full">Etiqueta <input name="label" placeholder="Celular de caja, tablet…"></label>
+      </div>
+      <div class="modal-actions"><button class="btn btn-primary" type="submit">Registrar dispositivo</button></div>
+    </form>`);
+  $('#f').addEventListener('submit', ev => {
+    ev.preventDefault();
+    submitForm(ev.target, async fd => {
+      await api('registerDevice', {
+        licenseId: l.licenseId, deviceId: fd.get('deviceId').trim(), label: fd.get('label').trim()
+      });
+      toast('Dispositivo registrado');
+    });
+  });
+  $('#modalBody').querySelectorAll('[data-dev]').forEach(btn => btn.addEventListener('click', async () => {
+    const deviceId = btn.dataset.id;
+    if (btn.dataset.dev === 'revoke') {
+      if (!confirm('¿Revocar este dispositivo? Dejará de validar la licencia.')) return;
+      try {
+        await api('revokeDevice', { deviceId });
+        closeModal(); await refresh(); toast('Dispositivo revocado');
+      } catch (e) { toast(e.message, true); }
+    } else {
+      openModal('Transferir dispositivo', `
+        <form id="f">
+          <p class="hint mono">${esc(deviceId)}</p>
+          <label>Licencia destino
+            <select name="toLicenseId">${others.map(o =>
+              `<option value="${o.id}">${esc(o.label)}</option>`).join('')}</select></label>
+          <div class="modal-actions"><button class="btn btn-primary" type="submit">Transferir</button></div>
+        </form>`);
+      $('#f').addEventListener('submit', ev => {
+        ev.preventDefault();
+        submitForm(ev.target, async fd => {
+          await api('transferDevice', { deviceId, toLicenseId: fd.get('toLicenseId') });
+          toast('Dispositivo transferido');
+        });
+      });
+    }
+  }));
+}
+async function historyModal(b, l) {
+  openModal('Historial — ' + b.nombre, '<p class="hint">Cargando…</p>');
+  try {
+    const [ev, pay] = await Promise.all([
+      api('listEvents', { licenseId: l.licenseId, limit: 60 }),
+      api('listPayments', { licenseId: l.licenseId, limit: 60 })
+    ]);
+    openModal('Historial — ' + b.nombre, `
+      <h3>Pagos</h3>
+      ${pay.payments.length ? pay.payments.map(p => `
+        <div class="history-row">
+          <div>${esc(p.concepto || 'Pago')}<br>
+            <small class="hint">${fmtDate(p.fecha || p.creadoEn)}${p.metodo ? ' · ' + esc(p.metodo) : ''}${p.referencia ? ' · ' + esc(p.referencia) : ''}</small></div>
+          <strong>${money(p.monto)}</strong>
+        </div>`).join('') : '<p class="hint">Sin pagos.</p>'}
+      <h3 style="margin-top:18px">Eventos</h3>
+      ${ev.events.length ? ev.events.map(e => `
+        <div class="history-row">
+          <div>${esc(e.detalle || e.tipo)}<br>
+            <small class="hint">${fmtDateTime(e.creadoEn)}</small></div>
+        </div>`).join('') : '<p class="hint">Sin eventos.</p>'}`);
+  } catch (e) { toast(e.message, true); closeModal(); }
+}
+$('#btnChangeKey').addEventListener('click', () => {
+  openModal('Cambiar clave de acceso', `
+    <form id="f">
+      <label>Clave nueva (mínimo 10 caracteres)
+        <input name="newAccessKey" type="password" autocomplete="new-password" minlength="10" required></label>
+      <label>Repite la clave nueva
+        <input name="confirmKey" type="password" autocomplete="new-password" required></label>
+      <p class="hint">Al cambiarla se cierran todas las sesiones abiertas del Panel.</p>
+      <div class="modal-actions"><button class="btn btn-primary" type="submit">Cambiar clave</button></div>
+    </form>`);
+  $('#f').addEventListener('submit', ev => {
+    ev.preventDefault();
+    const fd = new FormData(ev.target);
+    if (fd.get('newAccessKey') !== fd.get('confirmKey')) { toast('Las claves no coinciden', true); return; }
+    submitForm(ev.target, async () => {
+      await api('changeAccessKey', { newAccessKey: fd.get('newAccessKey') });
+      toast('Clave cambiada. Inicia sesión de nuevo.');
+      setTimeout(() => logout(''), 600);
+    });
+  });
+});
+
+/* delegación de acciones en tarjetas */
+$('#businesses').addEventListener('click', async ev => {
+  const btn = ev.target.closest('[data-act]');
+  if (!btn) return;
+  const b = findBusiness(btn.dataset.b);
+  const l = btn.dataset.l ? findLicense(btn.dataset.b, btn.dataset.l) : null;
+  try {
+    switch (btn.dataset.act) {
+      case 'edit-business': editBusiness(b); break;
+      case 'new-license': newLicense(b); break;
+      case 'deactivate-business':
+        if (confirm('¿Desactivar ' + b.nombre + '? Sus licencias quedarán suspendidas. No se borra nada.')) {
+          await api('deleteBusiness', { businessId: b.businessId });
+          await refresh(); toast('Negocio desactivado');
+        } break;
+      case 'activate-business':
+        await api('saveBusiness', { ...b, activo: true });
+        await refresh(); toast('Negocio reactivado'); break;
+      case 'trial':
+        if (confirm('¿Activar la prueba de 15 días para ' + b.nombre + '? El reloj corre desde ahora.')) {
+          const r = await api('activateTrial', { licenseId: l.licenseId });
+          await refresh(); toast('Prueba activa hasta el ' + fmtDate(r.license.expiresAt));
+        } break;
+      case 'extend': extendLicense(b, l); break;
+      case 'payment': recordPayment(b, l); break;
+      case 'devices': devicesModal(b, l); break;
+      case 'edit-license': editLicense(b, l); break;
+      case 'suspend':
+        if (confirm('¿Suspender la licencia de ' + b.nombre + '? Tendex dejará de validar como activa.')) {
+          await api('suspendLicense', { licenseId: l.licenseId });
+          await refresh(); toast('Licencia suspendida');
+        } break;
+      case 'reactivate':
+        await api('reactivateLicense', { licenseId: l.licenseId });
+        await refresh(); toast('Licencia reactivada'); break;
+      case 'history': historyModal(b, l); break;
+    }
+  } catch (e) { toast(e.message, true); }
+});
+
+/* ---------- arranque ---------- */
+if ('serviceWorker' in navigator) {
+  navigator.serviceWorker.register('sw.js').catch(() => {});
+}
+if (session && session.session && backendUrl &&
+    (!session.expiresAt || new Date(session.expiresAt) > new Date())) {
+  enterApp().catch(e => showLogin(e.message));
+} else {
+  showLogin('');
+}
