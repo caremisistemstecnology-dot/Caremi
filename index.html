@@ -1,109 +1,58 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="es">
 <head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="theme-color" content="#0B0F1A">
-<title>Licencias Caremi — Panel</title>
-<meta name="description" content="Panel privado de licencias de Caremi Sistems Technology">
-<link rel="manifest" href="manifest.webmanifest">
-<link rel="icon" href="assets/icon-192.png">
-<link rel="apple-touch-icon" href="assets/icon-192.png">
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Poppins:wght@400;500;600;700&family=Raleway:wght@400;500;600;700&display=swap" rel="stylesheet">
-<link rel="stylesheet" href="styles.css">
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#07192f">
+  <title>Tendex — Tu tienda en orden</title>
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" href="assets/icon-192.png">
+  <link rel="apple-touch-icon" href="assets/icon-192.png">
+  <link rel="stylesheet" href="styles.css?v=1.1.4">
 </head>
 <body>
-
-<!-- Acceso -->
-<section id="loginView" class="login">
-  <div class="login-card">
-    <img class="login-logo" src="assets/caremi-logo.jpg" alt="Caremi Sistems Technology">
-    <h1>Licencias Caremi</h1>
-    <p class="login-sub">Panel privado</p>
-    <form id="loginForm">
-      <label>URL del backend
-        <input id="loginUrl" type="url" inputmode="url" autocomplete="url"
-               placeholder="https://script.google.com/macros/s/…/exec" required>
-      </label>
-      <label>Clave de acceso
-        <input id="loginKey" type="password" autocomplete="current-password" required>
-      </label>
-      <p id="loginError" class="error" hidden></p>
-      <button class="btn btn-primary btn-block" type="submit" id="loginBtn">Entrar</button>
-    </form>
+  <div id="splash" aria-label="Cargando tu tienda">
+    <img src="assets/tendex-splash.jpg" alt="Tendex — Tu tienda en orden. Con tecnología de Caremi Sistems Technology">
+    <div class="splash-loading">Cargando tu tienda...</div>
   </div>
-</section>
 
-<!-- Panel -->
-<div id="appView" hidden>
-  <header class="topbar">
-    <div class="brand">
-      <img src="assets/caremi-isotipo.png" alt="" class="brand-iso">
-      <div>
-        <strong>Licencias Caremi</strong>
-        <span>Caremi Sistems Technology</span>
+  <div id="app" class="hidden">
+    <header id="topbar" class="hidden">
+      <div class="brand">
+        <img class="brand-icon" src="assets/tendex-icono.jpg" alt="">
+        <div>
+          <img class="store-logo" src="assets/logo-tienda-blanco.png" alt="Miscelánea La Nueva">
+          <div class="operator-line">Tendex · Opera: <strong id="operatorName"></strong></div>
+        </div>
       </div>
-    </div>
-    <nav class="topbar-actions">
-      <button class="btn btn-ghost" id="btnRefresh" type="button">Actualizar</button>
-      <button class="btn btn-ghost" id="btnChangeKey" type="button">Cambiar clave</button>
-      <button class="btn btn-ghost" id="btnLogout" type="button">Salir</button>
+      <div class="top-actions">
+        <button id="syncBtn" class="icon-btn" title="Sincronizar" aria-label="Sincronizar">↻</button>
+        <button id="settingsBtn" class="icon-btn" title="Ajustes" aria-label="Ajustes">⚙</button>
+        <button id="logoutBtn" class="icon-btn" title="Salir" aria-label="Salir">⇥</button>
+      </div>
+    </header>
+
+    <div id="statusBar" class="hidden"></div>
+    <main id="main"></main>
+
+    <nav id="bottomNav" class="hidden" aria-label="Secciones">
+      <button data-view="vender"><span>🛒</span>Vender</button>
+      <button data-view="productos"><span>▦</span>Productos</button>
+      <button data-view="entradas"><span>▤</span>Entradas</button>
+      <button data-view="fiado"><span>🤝</span>Clientes</button>
+      <button data-view="tickets"><span>▥</span>Tickets</button>
+      <button data-view="corte"><span>⚖</span>Corte</button>
     </nav>
-  </header>
-  <div class="gradient-line"></div>
-
-  <main class="main">
-    <section class="stats" id="stats" aria-label="Resumen"></section>
-
-    <section class="toolbar">
-      <input id="search" type="search" placeholder="Buscar negocio, sucursal o contacto…">
-      <select id="statusFilter" aria-label="Filtrar por estado">
-        <option value="">Todos los estados</option>
-        <option value="activa">Activas</option>
-        <option value="prueba">En prueba</option>
-        <option value="vencida">Vencidas</option>
-        <option value="suspendida">Suspendidas</option>
-        <option value="pendiente">Pendientes</option>
-      </select>
-      <button class="btn btn-primary" id="btnNewBusiness" type="button">+ Nuevo negocio</button>
-    </section>
-
-    <section class="columns">
-      <div class="card" id="upcomingCard">
-        <h2>Vencen pronto</h2>
-        <div id="upcoming"></div>
-      </div>
-      <div class="card" id="recentCard">
-        <h2>Pagos recientes</h2>
-        <div id="recentPayments"></div>
-      </div>
-    </section>
-
-    <section id="businesses" aria-label="Negocios y licencias"></section>
-    <p id="emptyState" class="empty" hidden></p>
-  </main>
-
-  <footer class="footer">
-    <img src="assets/caremi-logo-blanco.jpg" alt="Caremi Sistems Technology" class="footer-logo">
-    <span>Licencias Caremi v1.0.0 · Caremi Sistems Technology</span>
-  </footer>
-</div>
-
-<!-- Modal genérico -->
-<div id="modalBackdrop" class="backdrop" hidden>
-  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
-    <div class="modal-head">
-      <h2 id="modalTitle"></h2>
-      <button class="icon-btn" id="modalClose" type="button" aria-label="Cerrar">✕</button>
-    </div>
-    <div id="modalBody"></div>
   </div>
-</div>
 
-<div id="toast" class="toast" hidden></div>
+  <button id="carsusBtn" class="hidden" aria-label="Ayuda de Carsus">
+    <span class="carsus-ant"><img src="assets/carsus.webp" alt="Carsus, la hormiga de ayuda"></span>
+    <span>Carsus · Ayuda</span>
+  </button>
 
-<script src="app.js"></script>
+  <div id="modalRoot"></div>
+  <div id="toast" class="hidden" role="status"></div>
+
+  <script src="app.js?v=1.1.4"></script>
 </body>
 </html>
