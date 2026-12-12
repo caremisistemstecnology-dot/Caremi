@@ -103,3 +103,6 @@ video.scanner{width:100%;max-height:55dvh;background:#000;border-radius:16px;obj
 .carsus-ant{flex:0 0 64px;width:64px!important;height:64px!important;max-width:64px;max-height:64px;overflow:hidden}
 .carsus-ant img{display:block;width:64px!important;height:64px!important;max-width:64px;max-height:64px;object-fit:contain!important;object-position:center}
 .carsus-modal-img{max-width:96px;max-height:96px;overflow:hidden}
+
+#settingsBtn{position:relative}
+#settingsBtn[data-badge]:not([data-badge=""])::after{content:attr(data-badge);position:absolute;top:-4px;right:-4px;min-width:20px;height:20px;padding:0 5px;border-radius:999px;background:#e5484d;color:#fff;font-size:.72rem;font-weight:800;display:grid;place-items:center}
