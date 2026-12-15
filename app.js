@@ -228,11 +228,11 @@ function findLicense(bid, lid) {
 function openModal(title, html) {
   $('#modalTitle').textContent = title;
   $('#modalBody').innerHTML = html;
-  $('#modalBackdrop').hidden = false;
+  $('#modalBackdrop').hidden = false; $('#modalBackdrop').style.display = 'grid';
   const first = $('#modalBody input, #modalBody select, #modalBody textarea, #modalBody button');
   if (first) first.focus();
 }
-function closeModal() { $('#modalBackdrop').hidden = true; $('#modalBody').innerHTML = ''; }
+function closeModal() { $('#modalBackdrop').hidden = true; $('#modalBackdrop').style.display = 'none'; $('#modalBody').innerHTML = ''; }
 $('#modalClose').addEventListener('click', closeModal);
 $('#modalBackdrop').addEventListener('click', ev => { if (ev.target.id === 'modalBackdrop') closeModal(); });
 document.addEventListener('keydown', ev => { if (ev.key === 'Escape') closeModal(); });
@@ -279,7 +279,7 @@ $('#btnNewBusiness').addEventListener('click', () => {
       <label>Paquete <select name="plan">${planOptions('negocio')}</select></label>
       <label class="check"><input type="checkbox" name="trial" checked> Activar prueba de 15 días al crear</label>
       <div class="modal-actions">
-        <button class="btn" type="button" onclick="document.querySelector('#modalBackdrop').hidden=true">Cancelar</button>
+        <button class="btn" type="button" onclick="document.querySelector('#modalBackdrop').hidden=true;document.querySelector('#modalBackdrop').style.display='none'">Cancelar</button>
         <button class="btn btn-primary" type="submit">Crear negocio</button>
       </div>
     </form>`);
