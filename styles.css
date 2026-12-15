@@ -158,7 +158,7 @@ textarea { resize: vertical; min-height: 64px; }
 .revoked { color: var(--gris); text-decoration: line-through; }
 
 /* ---------- modal / toast ---------- */
-[hidden], .backdrop[hidden] { display: none !important; }
+[hidden] { display: none !important; }
 .backdrop {
   position: fixed; inset: 0; background: rgba(11, 15, 26, .58);
   display: grid; place-items: end center; z-index: 40; padding: 0;

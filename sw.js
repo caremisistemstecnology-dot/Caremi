@@ -1,6 +1,6 @@
 'use strict';
 /* Licencias Caremi — Panel PWA */
-const CACHE = 'caremi-licencias-v1.0.2';
+const CACHE = 'caremi-licencias-v1.0.1';
 const ASSETS = [
   './',
   'index.html',
